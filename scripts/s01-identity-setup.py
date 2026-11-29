@@ -93,6 +93,41 @@ print(json.dumps({'authenticators':[p['id'] for p in providers if 'privacy' in p
 ORIGIN='https://localhost:'+str(STATE['tlsPort'])
 CALLBACK_ORIGIN='https://localhost:'+str(STATE['tlsPort'])
 PREFIX='/admin/realms/dossiercle'
+ADMIN_API_SCOPE = 'kc-admin-api'
+
+
+def verify_admin_api_scope_roles(scope_id):
+    path = PREFIX + '/client-scopes/' + urllib.parse.quote(scope_id, safe='') + '/scope-mappings'
+    mappings = request('GET', path, token=TOKEN)
+    # The native scope adds an audience without filtering service-account roles.
+    if mappings.get('realmMappings') or mappings.get('clientMappings'):
+        raise RuntimeError('NATIVE_ADMIN_API_SCOPE_ROLE_MAPPINGS_UNEXPECTED')
+
+
+def find_admin_api_scope():
+    scopes = request('GET', PREFIX + '/client-scopes', token=TOKEN)
+    matches = [scope for scope in scopes if scope['name'] == ADMIN_API_SCOPE]
+    if not matches:
+        return None  # Keycloak before the native Admin REST audience check.
+    if len(matches) != 1:
+        raise RuntimeError('NATIVE_ADMIN_API_SCOPE_AMBIGUOUS')
+    scope = matches[0]
+    included_in_token = scope.get('attributes', {}).get('include.in.token.scope') == 'true'
+    mappers = scope.get('protocolMappers', [])
+    if not scope.get('id') or scope.get('protocol') != 'openid-connect' or not included_in_token:
+        raise RuntimeError('NATIVE_ADMIN_API_SCOPE_INVALID')
+    if len(mappers) != 1:
+        raise RuntimeError('NATIVE_ADMIN_API_MAPPER_INVALID')
+    mapper = mappers[0]
+    if (mapper.get('protocol') != 'openid-connect'
+            or mapper.get('protocolMapper') != 'oidc-admin-api-audience-mapper'
+            or mapper.get('config', {}).get('access.token.claim') != 'true'):
+        raise RuntimeError('NATIVE_ADMIN_API_MAPPER_INVALID')
+    verify_admin_api_scope_roles(scope['id'])
+    return scope['id']
+
+
+admin_scope_id = find_admin_api_scope()
 # Immutable technical username/contact/root are administrative identity binding,
 # never browser-editable attributes. Native user-profile configuration persists them.
 profile=request('GET',PREFIX+'/users/profile',token=TOKEN)
@@ -177,12 +212,28 @@ def ensure_client(client_id,roles=(),standard=False):
         request('POST',PREFIX+'/users/'+subject+'/role-mappings/clients/'+management,mappings,TOKEN)
         request('POST',PREFIX+'/clients/'+identifier+'/scope-mappings/clients/'+management,mappings,TOKEN)
     return identifier
-ensure_client('s01-bff',standard=True)
-ensure_client('s01-resolver',roles=('view-users','query-users'))
-ensure_client('s01-identity',roles=('manage-users',))
-# Native partialImport is needed to preserve the subject reserved before J1.
-# This credential belongs only to the isolated identity coordinator, never BFF.
-ensure_client('s01-importer',roles=('manage-realm','view-users','query-users'))
+bff_id = ensure_client('s01-bff', standard=True)
+ADMIN_CLIENT_ROLES = {
+    's01-resolver': ('view-users', 'query-users'),
+    's01-identity': ('manage-users',),
+    # Native partialImport preserves the subject reserved before J1.
+    # This credential belongs only to the isolated identity coordinator, never BFF.
+    's01-importer': ('manage-realm', 'view-users', 'query-users'),
+}
+admin_client_ids = {
+    client_id: ensure_client(client_id, roles=roles)
+    for client_id, roles in ADMIN_CLIENT_ROLES.items()
+}
+if admin_scope_id is not None:
+    scope_path = '/' + urllib.parse.quote(admin_scope_id, safe='')
+    for identifier in admin_client_ids.values():
+        path = PREFIX + '/clients/' + identifier
+        optional_path = path + '/optional-client-scopes'
+        optional_scopes = request('GET', optional_path, token=TOKEN)
+        if any(scope['id'] == admin_scope_id for scope in optional_scopes):
+            # Keycloak does not promote an optional association with a default-scope PUT.
+            request('DELETE', optional_path + scope_path, token=TOKEN)
+        request('PUT', path + '/default-client-scopes' + scope_path, token=TOKEN)
 # Close inherited realm clients as well as the four explicitly provisioned clients.
 # realm-management remains the bearer-only carrier of native administrative roles.
 for entry in request('GET',PREFIX+'/clients',token=TOKEN):
@@ -200,6 +251,24 @@ for entry in request('GET',PREFIX+'/clients',token=TOKEN):
     for kind in ['default-client-scopes','optional-client-scopes']:
         for scope in request('GET',PREFIX+'/clients/'+entry['id']+'/'+kind,token=TOKEN):
             if scope['name']=='offline_access': request('DELETE',PREFIX+'/clients/'+entry['id']+'/'+kind+'/'+scope['id'],token=TOKEN)
+
+
+def verify_admin_api_scope(scope_id, admin_clients, browser_id):
+    for client_id, identifier in admin_clients.items():
+        path = PREFIX + '/clients/' + identifier + '/default-client-scopes'
+        scopes = request('GET', path, token=TOKEN)
+        if [scope['id'] for scope in scopes if scope['name'] == ADMIN_API_SCOPE] != [scope_id]:
+            raise RuntimeError('NATIVE_ADMIN_API_SCOPE_NOT_CONVERGED_' + client_id)
+    for kind in ('default-client-scopes', 'optional-client-scopes'):
+        path = PREFIX + '/clients/' + browser_id + '/' + kind
+        scopes = request('GET', path, token=TOKEN)
+        if any(scope['name'] == ADMIN_API_SCOPE for scope in scopes):
+            raise RuntimeError('NATIVE_ADMIN_API_SCOPE_UNEXPECTED_FOR_BFF')
+    verify_admin_api_scope_roles(scope_id)
+
+
+if admin_scope_id is not None:
+    verify_admin_api_scope(admin_scope_id, admin_client_ids, bff_id)
 # Required action native only; no native Keycloak TOTP credential generation.
 for alias in ['CONFIGURE_TOTP','UPDATE_PASSWORD','CONFIGURE_RECOVERY_AUTHN_CODES']:
     action=request('GET',PREFIX+'/authentication/required-actions/'+alias,token=TOKEN)
