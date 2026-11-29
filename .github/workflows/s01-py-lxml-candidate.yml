@@ -1,0 +1,198 @@
+name: S01 source-linked lxml candidate
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - .github/workflows/s01-py-lxml-candidate.yml
+      - infra/images/s01-py-lxml/Dockerfile
+      - infra/images/s01-py-lxml/pins.json
+permissions:
+  contents: read
+
+jobs:
+  qualify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Rebuild and qualify the lxml wheel in isolation
+        shell: bash
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          umask 077
+          python3 - <<'PYTHON'
+          from concurrent.futures import ThreadPoolExecutor
+          from hashlib import sha256
+          import json
+          import os
+          from pathlib import Path
+          import re
+          from shutil import copyfile
+          import subprocess
+          from tempfile import TemporaryDirectory
+          from urllib.parse import urlsplit
+          from urllib.request import HTTPRedirectHandler, Request, build_opener
+          from uuid import uuid4
+
+
+          class HttpsRedirect(HTTPRedirectHandler):
+              def redirect_request(self, request, response, code, message, headers, url):
+                  if urlsplit(url).scheme != "https" or urlsplit(url).hostname != urlsplit(request.full_url).hostname:
+                      raise ValueError("Unexpected input redirect")
+                  return super().redirect_request(request, response, code, message, headers, url)
+
+
+          def verified(data, size, digest):
+              return len(data) == size and sha256(data).hexdigest() == digest.removeprefix("sha256:")
+
+
+          def download(url, limit, headers=None):
+              if urlsplit(url).scheme != "https" or not 0 < limit <= 100_000_000:
+                  raise ValueError("Unexpected input URL or size")
+              with build_opener(HttpsRedirect()).open(Request(url, headers=headers or {}), timeout=45) as response:
+                  return response.read(limit + 1)
+
+
+          def acquire(item):
+              path, url, pin = item
+              data = download(url, pin["bytes"])
+              if not verified(data, pin["bytes"], pin["sha256"]):
+                  raise ValueError(f"Input integrity failure: {path.name}")
+              path.write_bytes(data)
+
+
+          def prepare_context(context, recipe, manifest, pins):
+              for group in ("build", "source", "tools"):
+                  (context / group).mkdir(parents=True)
+              copyfile(recipe, context / "Dockerfile")
+              copyfile(manifest, context / "pins.json")
+              source = pins["source"]
+              downloads = [(context / "source" / source["file"], source["url"], source)]
+              downloads += [
+                  (context / "tools" / pin["filename"], pin["url"], pin)
+                  for pin in pins["tools"].values()
+              ]
+              for name, pin in pins["packages"].items():
+                  filename = f"{name}-{pin['version']}.apk"
+                  downloads.append((context / "build" / filename, f"{pins['apkDirectory']}/{filename}", pin))
+              with ThreadPoolExecutor(max_workers=4) as pool:
+                  list(pool.map(acquire, downloads))
+
+
+          def verify_parent(parent):
+              repository = "https://registry-1.docker.io/v2/library/python"
+              auth = "https://auth.docker.io/token?service=registry.docker.io&scope=repository:library/python:pull"
+              token = json.loads(download(auth, 16_384))["token"]
+              headers = {
+                  "Authorization": f"Bearer {token}",
+                  "Accept": "application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json",
+              }
+              index = download(f"{repository}/manifests/{parent['index']}", 262_144, headers)
+              if len(index) > 262_144 or not verified(index, len(index), parent["index"]):
+                  raise ValueError("Parent index digest mismatch")
+              amd64, = (
+                  entry for entry in json.loads(index)["manifests"]
+                  if (entry["platform"]["os"], entry["platform"]["architecture"]) == ("linux", "amd64")
+              )
+              if amd64["digest"] != parent["manifest"] or parent["platform"] != "linux/amd64":
+                  raise ValueError("Parent platform or manifest mismatch")
+              manifest = download(f"{repository}/manifests/{parent['manifest']}", amd64["size"], headers)
+              if not verified(manifest, amd64["size"], parent["manifest"]):
+                  raise ValueError("Parent manifest digest mismatch")
+              if json.loads(manifest)["config"]["digest"] != parent["config"]:
+                  raise ValueError("Parent config digest mismatch")
+
+
+          def docker(arguments, timeout=120, *, require_failure=False):
+              result = subprocess.run(
+                  ["docker", *arguments], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout
+              )
+              if require_failure:
+                  if result.returncode == 0 or b"Input integrity failure:" not in result.stdout:
+                      raise ValueError("Corrupted input did not fail its integrity check")
+              elif result.returncode:
+                  raise ValueError(f"Docker {arguments[1]} failed with exit code {result.returncode}")
+
+
+          def build(context, target, output, pins, *, require_failure=False):
+              builder = f"s01-lxml-{uuid4().hex[:12]}"
+              create = ["buildx", "create", "--name", builder, "--driver", "docker-container",
+                        "--driver-opt", f"image={pins['buildkit']}"]
+              docker(create)
+              try:
+                  parent = pins["parent"]
+                  docker([
+                      "buildx", "build", "--builder", builder, "--platform", parent["platform"],
+                      "--network", "none", "--no-cache", "--progress", "plain", "--target", target,
+                      "--build-arg", f"PARENT_IMAGE=docker.io/library/python@{parent['manifest']}",
+                      "--output", f"type=local,dest={output}", str(context),
+                  ], timeout=540, require_failure=require_failure)
+              finally:
+                  docker(["buildx", "rm", builder])
+
+
+          workflow = Path(".github/workflows/s01-py-lxml-candidate.yml")
+          manifest = Path("infra/images/s01-py-lxml/pins.json")
+          recipe = manifest.with_name("Dockerfile")
+          pins = json.loads(manifest.read_bytes())
+          head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+          if not re.fullmatch(r"[a-f0-9]{40}", head) or head != os.environ["HEAD_SHA"]:
+              raise SystemExit("Checkout differs from PR head")
+
+          print("Verifying the pinned Python parent", flush=True)
+          verify_parent(pins["parent"])
+          with TemporaryDirectory(prefix="s01-lxml-", dir=os.environ["RUNNER_TEMP"]) as tmp:
+              work = Path(tmp)
+              context = work / "inputs"
+              print("Acquiring the pinned build and runtime inputs", flush=True)
+              prepare_context(context, recipe, manifest, pins)
+              source = context / "source" / pins["source"]["file"]
+              original = source.read_bytes()
+              source.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+              print("Checking rejection of a corrupted source archive", flush=True)
+              build(context, "verified", work / "invalid", pins, require_failure=True)
+              source.write_bytes(original)
+
+              results = []
+              for index_state in ("absent", "changed"):
+                  if index_state == "changed":
+                      index = context / "index/APKINDEX.tar.gz"
+                      index.parent.mkdir()
+                      index.write_bytes(b"synthetic unavailable Alpine index")
+                  print(f"Qualifying an independent build with the Alpine index {index_state}", flush=True)
+                  output = work / f"proof-{index_state}"
+                  build(context, "qualify", output, pins)
+                  results.append({
+                      filename: json.loads((output / filename).read_bytes())
+                      for filename in ("wheel.json", "native.json")
+                  })
+              if results[0] != results[1]:
+                  raise ValueError("Independent lxml builds produced different qualification evidence")
+
+          proof = {
+              "status": "PASS", "head": head, "run": os.environ["GITHUB_RUN_ID"],
+              "attempt": os.environ["GITHUB_RUN_ATTEMPT"], "builds": len(results),
+              "inputIntegrityRejection": "PASS",
+              "inputs": {path.name: sha256(path.read_bytes()).hexdigest() for path in (workflow, manifest, recipe)},
+              "parent": pins["parent"], "buildkit": pins["buildkit"],
+              "source": pins["source"], "tools": pins["tools"], "packages": pins["packages"],
+              "preflightSignedIndex": pins["preflightSignedIndex"],
+              "alpineIndexIndependence": {"absent": "PASS", "changed": "PASS"},
+              "wheel": results[0]["wheel.json"], "native": results[0]["native.json"],
+          }
+          destination = Path(os.environ["RUNNER_TEMP"]) / "s01-lxml-evidence.json"
+          destination.write_text(json.dumps(proof, indent=2, sort_keys=True) + "\n")
+          print("Independent wheel digests and runtime checks agree", flush=True)
+          PYTHON
+      - name: Retain lxml qualification evidence
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: s01-lxml-candidate-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/s01-lxml-evidence.json
+          if-no-files-found: error
+          retention-days: 7
