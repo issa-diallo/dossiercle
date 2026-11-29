@@ -1,0 +1,278 @@
+name: S01 source-linked psycopg2 candidate
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - .github/workflows/s01-py-psycopg2-candidate.yml
+      - infra/images/s01-py-psycopg2/Dockerfile
+      - infra/images/s01-py-psycopg2/pins.json
+permissions:
+  contents: read
+
+jobs:
+  qualify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Rebuild and qualify the psycopg2 wheel in isolation
+        shell: bash
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          umask 077
+          python3 - <<'PYTHON'
+          from concurrent.futures import ThreadPoolExecutor
+          from hashlib import sha256
+          import json
+          import os
+          from pathlib import Path
+          import re
+          from shutil import copyfile
+          import subprocess
+          from tempfile import TemporaryDirectory
+          from time import monotonic, sleep
+          from urllib.parse import urlsplit
+          from urllib.request import HTTPRedirectHandler, Request, build_opener
+          from uuid import uuid4
+
+
+          class HttpsRedirect(HTTPRedirectHandler):
+              def redirect_request(self, request, response, code, message, headers, url):
+                  if urlsplit(url).scheme != "https" or urlsplit(url).hostname != urlsplit(request.full_url).hostname:
+                      raise ValueError("Unexpected input redirect")
+                  return super().redirect_request(request, response, code, message, headers, url)
+
+
+          def verified(data, size, digest):
+              return len(data) == size and sha256(data).hexdigest() == digest.removeprefix("sha256:")
+
+
+          def download(url, limit, headers=None):
+              if urlsplit(url).scheme != "https" or not 0 < limit <= 100_000_000:
+                  raise ValueError("Unexpected input URL or size")
+              with build_opener(HttpsRedirect()).open(Request(url, headers=headers or {}), timeout=45) as response:
+                  return response.read(limit + 1)
+
+
+          def acquire(item):
+              path, url, pin = item
+              data = download(url, pin["bytes"])
+              if not verified(data, pin["bytes"], pin["sha256"]):
+                  raise ValueError(f"Input integrity failure: {path.name}")
+              path.write_bytes(data)
+
+
+          def prepare_context(context, recipe, manifest, pins):
+              for group in ("build", "source", "tools"):
+                  (context / group).mkdir(parents=True)
+              copyfile(recipe, context / "Dockerfile")
+              copyfile(manifest, context / "pins.json")
+              source = pins["source"]
+              downloads = [(context / "source" / source["file"], source["url"], source)]
+              downloads += [
+                  (context / "tools" / pin["filename"], pin["url"], pin)
+                  for pin in pins["tools"].values()
+              ]
+              for name, pin in pins["packages"].items():
+                  filename = f"{name}-{pin['version']}.apk"
+                  downloads.append((context / "build" / filename, f"{pins['apkDirectory']}/{filename}", pin))
+              with ThreadPoolExecutor(max_workers=4) as pool:
+                  list(pool.map(acquire, downloads))
+
+
+          def verify_parent(parent):
+              repository = "https://registry-1.docker.io/v2/library/python"
+              auth = "https://auth.docker.io/token?service=registry.docker.io&scope=repository:library/python:pull"
+              token = json.loads(download(auth, 16_384))["token"]
+              headers = {
+                  "Authorization": f"Bearer {token}",
+                  "Accept": "application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json",
+              }
+              index = download(f"{repository}/manifests/{parent['index']}", 262_144, headers)
+              if len(index) > 262_144 or not verified(index, len(index), parent["index"]):
+                  raise ValueError("Parent index digest mismatch")
+              amd64, = (
+                  entry for entry in json.loads(index)["manifests"]
+                  if (entry["platform"]["os"], entry["platform"]["architecture"]) == ("linux", "amd64")
+              )
+              if amd64["digest"] != parent["manifest"] or parent["platform"] != "linux/amd64":
+                  raise ValueError("Parent platform or manifest mismatch")
+              manifest = download(f"{repository}/manifests/{parent['manifest']}", amd64["size"], headers)
+              if not verified(manifest, amd64["size"], parent["manifest"]):
+                  raise ValueError("Parent manifest digest mismatch")
+              if json.loads(manifest)["config"]["digest"] != parent["config"]:
+                  raise ValueError("Parent config digest mismatch")
+
+
+          def docker(arguments, timeout=120, *, stdin=None, expect_error=None):
+              result = subprocess.run(
+                  ["docker", *arguments], input=stdin, stdout=subprocess.PIPE,
+                  stderr=subprocess.STDOUT, timeout=timeout,
+              )
+              if expect_error is not None:
+                  if result.returncode == 0 or expect_error not in result.stdout:
+                      raise ValueError("Corrupted libpq did not fail its integrity check")
+              elif result.returncode:
+                  raise ValueError(f"Docker {arguments[0]} failed with exit code {result.returncode}")
+              return result.stdout
+
+
+          def build(context, pins, *, image=None, damaged_input=None):
+              builder = f"s01-psycopg2-{uuid4().hex[:12]}"
+              docker(["buildx", "create", "--name", builder, "--driver", "docker-container",
+                      "--driver-opt", f"image={pins['buildkit']}"])
+              try:
+                  parent = pins["parent"]
+                  target = ["--target", "qualify", "--load", "--tag", image] if image else ["--target", "verified"]
+                  docker([
+                      "buildx", "build", "--builder", builder, "--platform", parent["platform"],
+                      "--network", "none", "--no-cache", "--progress", "plain", *target,
+                      "--build-arg", f"PARENT_IMAGE=docker.io/library/python@{parent['manifest']}",
+                      str(context),
+                  ], timeout=450, expect_error=damaged_input)
+              finally:
+                  docker(["buildx", "rm", builder])
+
+
+          def start_fixture(name, fixture):
+              docker(["pull", "--platform", "linux/amd64", fixture["image"]])
+              config = docker(["image", "inspect", "--format", "{{.Id}}", fixture["image"]])
+              if config.decode().strip() != fixture["config"]:
+                  raise ValueError("Unexpected PostgreSQL fixture image config")
+              docker([
+                  "run", "--detach", "--pull", "never", "--network", "none", "--name", name,
+                  "--tmpfs", "/var/lib/postgresql/data:rw,size=128m",
+                  "--env", "POSTGRES_USER=qualification", "--env", "POSTGRES_DB=qualification",
+                  "--env", "POSTGRES_PASSWORD=synthetic-fixture",
+                  "--health-cmd", "pg_isready -h 127.0.0.1 -U qualification -d qualification",
+                  "--health-interval", "1s", "--health-timeout", "2s", "--health-retries", "30",
+                  fixture["image"], "-c", "listen_addresses=127.0.0.1", "-c", "ssl=off",
+              ])
+
+
+          def wait_for_fixture(name):
+              deadline = monotonic() + 60
+              while monotonic() < deadline:
+                  state = docker(["inspect", "--format", "{{.State.Health.Status}}", name]).strip()
+                  if state == b"healthy":
+                      return
+                  if state == b"unhealthy":
+                      break
+                  sleep(1)
+              raise ValueError("Synthetic PostgreSQL fixture did not become ready")
+
+
+          def inspect_and_query(image, fixture, server_version):
+              proof = {}
+              for name in ("wheel", "native"):
+                  output = docker(["run", "--rm", "--pull", "never", "--network", "none",
+                                   image, "cat", f"/proof/{name}.json"])
+                  proof[name] = json.loads(output)
+              test = b"""
+          import json
+          import sys
+
+          import psycopg2
+
+          connection = psycopg2.connect(
+              host="127.0.0.1", dbname="qualification", user="qualification",
+              password="synthetic-fixture", sslmode="disable", gssencmode="disable",
+              connect_timeout=5,
+          )
+          try:
+              if connection.server_version != int(sys.argv[1]) or connection.info.ssl_in_use:
+                  raise SystemExit("Unexpected synthetic PostgreSQL connection")
+              with connection.cursor() as cursor:
+                  cursor.execute("SELECT %s::text, %s::int + %s::int", ("synthetic", 19, 23))
+                  if cursor.fetchall() != [("synthetic", 42)]:
+                      raise SystemExit("Synthetic psycopg2 SQL round trip failed")
+              connection.rollback()
+              print(json.dumps({"status": "PASS", "serverVersion": connection.server_version}))
+          finally:
+              connection.close()
+          """
+              # Only the candidate shares the fixture's isolated loopback interface.
+              proof["sql"] = json.loads(docker([
+                  "run", "--rm", "--pull", "never", "--network", f"container:{fixture}",
+                  "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+                  "-i", image, "python", "-", str(server_version),
+              ], stdin=test))
+              return proof
+
+
+          workflow = Path(".github/workflows/s01-py-psycopg2-candidate.yml")
+          manifest = Path("infra/images/s01-py-psycopg2/pins.json")
+          recipe = manifest.with_name("Dockerfile")
+          pins = json.loads(manifest.read_bytes())
+          head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+          if not re.fullmatch(r"[a-f0-9]{40}", head) or head != os.environ["HEAD_SHA"]:
+              raise SystemExit("Checkout differs from PR head")
+
+          print("Verifying the pinned Python parent", flush=True)
+          verify_parent(pins["parent"])
+          with TemporaryDirectory(prefix="s01-psycopg2-", dir=os.environ["RUNNER_TEMP"]) as tmp:
+              context = Path(tmp) / "inputs"
+              print("Acquiring the pinned build and runtime inputs", flush=True)
+              prepare_context(context, recipe, manifest, pins)
+              libpq = context / f"build/libpq-{pins['packages']['libpq']['version']}.apk"
+              original = libpq.read_bytes()
+              libpq.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+              print("Checking rejection of the corrupted libpq APK", flush=True)
+              build(context, pins, damaged_input=f"Input integrity failure: {libpq.name}".encode())
+              libpq.write_bytes(original)
+
+              fixture = f"s01-psycopg2-db-{uuid4().hex[:12]}"
+              start_fixture(fixture, pins["postgresFixture"])
+              try:
+                  wait_for_fixture(fixture)
+                  results = []
+                  for index_state in ("absent", "changed"):
+                      if index_state == "changed":
+                          index = context / "index/APKINDEX.tar.gz"
+                          index.parent.mkdir()
+                          index.write_bytes(b"synthetic unavailable Alpine index")
+                      print(f"Qualifying an independent build with the Alpine index {index_state}", flush=True)
+                      image = f"s01-psycopg2-qualification:{uuid4().hex[:12]}"
+                      try:
+                          build(context, pins, image=image)
+                          results.append(inspect_and_query(image, fixture, pins["postgresFixture"]["serverVersion"]))
+                      finally:
+                          if subprocess.run(
+                              ["docker", "image", "inspect", image], stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, timeout=30,
+                          ).returncode == 0:
+                              docker(["image", "rm", image])
+                  if results[0] != results[1]:
+                      raise ValueError("Independent psycopg2 builds produced different qualification evidence")
+              finally:
+                  docker(["rm", "--force", "--volumes", fixture])
+
+          proof = {
+              "status": "PASS", "head": head, "run": os.environ["GITHUB_RUN_ID"],
+              "attempt": os.environ["GITHUB_RUN_ATTEMPT"], "builds": len(results),
+              "scope": "psycopg2 wheel linkage and isolated synthetic SQL",
+              "libpqIntegrityRejection": "PASS",
+              "inputs": {path.name: sha256(path.read_bytes()).hexdigest() for path in (workflow, manifest, recipe)},
+              "parent": pins["parent"], "buildkit": pins["buildkit"],
+              "source": pins["source"], "tools": pins["tools"], "packages": pins["packages"],
+              "postgresFixture": pins["postgresFixture"],
+              "preflightSignedIndex": pins["preflightSignedIndex"],
+              "alpineIndexIndependence": {"absent": "PASS", "changed": "PASS"},
+              **results[0],
+          }
+          destination = Path(os.environ["RUNNER_TEMP"]) / "s01-psycopg2-evidence.json"
+          destination.write_text(json.dumps(proof, indent=2, sort_keys=True) + "\n")
+          print("Independent wheel digests, native linkage and SQL results agree", flush=True)
+          PYTHON
+      - name: Retain psycopg2 qualification evidence
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: s01-psycopg2-candidate-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/s01-psycopg2-evidence.json
+          if-no-files-found: error
+          retention-days: 7

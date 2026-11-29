@@ -1,0 +1,198 @@
+{
+  "parent": {
+    "tag": "python:3.12.16-alpine3.24",
+    "index": "sha256:c5ba3deef00c7758561a0f03c26f44f10589263d40e732b8748e0d1f38f6dd89",
+    "manifest": "sha256:a61cbd76a882645de7f91423329fe43a67eed60d7da24f9e5331414bb3618b20",
+    "config": "sha256:4076016aea5420e5c87eb52280edfc527ace1ce31dc1c9288b1cc4ef9a0e8905",
+    "platform": "linux/amd64",
+    "alpineRelease": "3.24.4",
+    "apkTools": "3.0.9-r0"
+  },
+  "buildkit": "moby/buildkit:v0.35.1@sha256:7583a0667093d941826bcd1d2878d6a360dfd08a82c93e6d6a6f6cce78801e12",
+  "sourceDateEpoch": 1700000000,
+  "preflightSignedIndex": {
+    "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/x86_64/APKINDEX.tar.gz",
+    "bytes": 528749,
+    "sha256": "bbba96da956403cb6149ee1a550e705b532aa2b0798613ad056802d2d7eb3a01",
+    "signatureCheck": "apk verify with pinned parent keys",
+    "receiptSha256": "238de32870034108758cbda9220f87ecd9fff6b8d56200f6807066f845940ff1"
+  },
+  "source": {
+    "version": "2.9.10",
+    "file": "psycopg2-binary-2.9.10.tar.gz",
+    "url": "https://files.pythonhosted.org/packages/cb/0e/bdc8274dc0585090b4e3432267d7be4dfbfd8971c0fa59167c711105a6bf/psycopg2-binary-2.9.10.tar.gz",
+    "bytes": 385764,
+    "sha256": "4b3df0e6990aa98acda57d983942eff13d824135fe2250e6522edaa782a06de2",
+    "metadata": [
+      "Name: psycopg2-binary",
+      "Version: 2.9.10",
+      "Requires-Python: >=3.8"
+    ],
+    "licenseSha256": "9614b85dfc9a72c5b2ca33144c1d7e1ed3b1c297459d9fb28a6a5762c2e8d71b"
+  },
+  "tools": {
+    "setuptools": {
+      "version": "84.2.1",
+      "filename": "setuptools-84.2.1-py3-none-any.whl",
+      "url": "https://files.pythonhosted.org/packages/ef/55/6dc6d6bb953bdfc52519a0059592c52b6e3b8ad51cf8256dffceb55b0610/setuptools-84.2.1-py3-none-any.whl",
+      "bytes": 876263,
+      "sha256": "ca140b45d5325a9478f880e351484f62fef15f336462e449ca0c03c873d589c2"
+    }
+  },
+  "apkDirectory": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/x86_64",
+  "packages": {
+    "binutils": {
+      "version": "2.45.1-r1",
+      "bytes": 3229647,
+      "sha256": "15682887459d216585feb438bbfb7ec63e1f33e77c453f44637d2d9d8c35977d",
+      "license": "GPL-2.0-or-later AND LGPL-2.1-or-later AND BSD-3-Clause",
+      "sourceCommit": "673df4f3ce2e71e9bcfbf64939332917a35795fc"
+    },
+    "gcc": {
+      "version": "15.2.0-r5",
+      "bytes": 60496469,
+      "sha256": "d1d482472ed91240731c60dbae8176bc1e32e1dfb694856da6759f6d32716325",
+      "license": "GPL-2.0-or-later AND LGPL-2.1-or-later",
+      "sourceCommit": "423a8ad043d07f2c7546c8ec3e2b0384cda360ae"
+    },
+    "gmp": {
+      "version": "6.3.0-r4",
+      "bytes": 220074,
+      "sha256": "85323ef5bce8ff234736dc2d6592ea37aebdc6348a531e27430bdfe38364d256",
+      "license": "LGPL-3.0-or-later OR GPL-2.0-or-later",
+      "sourceCommit": "206e7b39f7884d62a174aba4d33a42454518c1c2"
+    },
+    "isl26": {
+      "version": "0.26-r2",
+      "bytes": 915985,
+      "sha256": "30999fb66e296c8ea7aa102cad0d3095519b3022abb622d2951dd29367310ea9",
+      "license": "MIT",
+      "sourceCommit": "4f94ecd650b5ea9d18882e45048ad78536fd3149"
+    },
+    "jansson": {
+      "version": "2.15.0-r0",
+      "bytes": 48950,
+      "sha256": "7681b41486e1f2b2efce11875c839533464ae8857d30fc49130f0039c6585fdb",
+      "license": "MIT",
+      "sourceCommit": "88919740865a31680e7f1c4cb568dfd7a87e9f08"
+    },
+    "libatomic": {
+      "version": "15.2.0-r5",
+      "bytes": 10241,
+      "sha256": "c5ec550c73dd7b4e81e206fdff3cf4c46b0ae1b29fec1db5cd4e12d88416abbf",
+      "license": "GPL-2.0-or-later AND LGPL-2.1-or-later",
+      "sourceCommit": "423a8ad043d07f2c7546c8ec3e2b0384cda360ae"
+    },
+    "libcrypto3": {
+      "version": "3.5.9-r1",
+      "bytes": 1980117,
+      "sha256": "042026082cc9bc7872d1baa81755c50efa70b05f03b5369fdc5f0a1303009720",
+      "license": "Apache-2.0",
+      "sourceCommit": "0f4c7e8d0f5f7cebbdc2156eca4391080b732bf2",
+      "qualificationBuildOnly": true
+    },
+    "libgcc": {
+      "version": "15.2.0-r5",
+      "bytes": 80348,
+      "sha256": "393dcd32629f06d7d85409c272d142d0c082772d10b87ef55ee82f47de3be637",
+      "license": "GPL-2.0-or-later AND LGPL-2.1-or-later",
+      "sourceCommit": "423a8ad043d07f2c7546c8ec3e2b0384cda360ae"
+    },
+    "libgcc-static": {
+      "version": "15.2.0-r5",
+      "bytes": 2249602,
+      "sha256": "563244a562f5c48b921f7f0b4a571e373cfcba65175fe2d4f752c5f975738bcd",
+      "license": "GPL-2.0-or-later AND LGPL-2.1-or-later",
+      "sourceCommit": "423a8ad043d07f2c7546c8ec3e2b0384cda360ae"
+    },
+    "libgomp": {
+      "version": "15.2.0-r5",
+      "bytes": 153729,
+      "sha256": "e7204aad00e31d544e0a34eac5a7eb7d3586d2b7b22afd6e5907189c4e0337cc",
+      "license": "GPL-2.0-or-later AND LGPL-2.1-or-later",
+      "sourceCommit": "423a8ad043d07f2c7546c8ec3e2b0384cda360ae"
+    },
+    "libpq": {
+      "version": "18.7-r0",
+      "bytes": 160326,
+      "sha256": "b91369ece17e3863a7a737b2e6e9b21c94853bcc2fe38cde2a4e9a0253da9ad7",
+      "license": "PostgreSQL",
+      "sourceCommit": "33a57d3919ee0227231f5a3e599540514584e309"
+    },
+    "libpq-dev": {
+      "version": "18.7-r0",
+      "bytes": 642280,
+      "sha256": "ac98be9e7719d481575d4a4a439d50dd6c16338f25a9ed16858b13ef406d318f",
+      "license": "PostgreSQL",
+      "sourceCommit": "33a57d3919ee0227231f5a3e599540514584e309"
+    },
+    "libssl3": {
+      "version": "3.5.9-r1",
+      "bytes": 382098,
+      "sha256": "18c5778cbe52e1991303f8531970b05d4e6e036ea08349322f7422f42a689dc7",
+      "license": "Apache-2.0",
+      "sourceCommit": "0f4c7e8d0f5f7cebbdc2156eca4391080b732bf2",
+      "qualificationBuildOnly": true
+    },
+    "libstdc++": {
+      "version": "15.2.0-r5",
+      "bytes": 961295,
+      "sha256": "14c987b556f5385a5db18376e788c75f37d85321b8dc1920d926ea7daac1d6f6",
+      "license": "GPL-2.0-or-later AND LGPL-2.1-or-later",
+      "sourceCommit": "423a8ad043d07f2c7546c8ec3e2b0384cda360ae"
+    },
+    "mpc1": {
+      "version": "1.3.1-r1",
+      "bytes": 48549,
+      "sha256": "c2247438e163f1c11646428f07576ceb3cf3167f9a9a5c6526021f778d77adb6",
+      "license": "LGPL-3.0-or-later",
+      "sourceCommit": "84a227baf001b6e0208e3352b294e4d7a40e93de"
+    },
+    "mpfr4": {
+      "version": "4.2.2-r0",
+      "bytes": 313348,
+      "sha256": "93620a803d416e8c05150fb14413796df14ea370322dff6bd106455deab15646",
+      "license": "LGPL-3.0-or-later",
+      "sourceCommit": "011955c827a3e7545ea82225e1f20c6a06617c7a"
+    },
+    "musl-dev": {
+      "version": "1.2.6-r3",
+      "bytes": 3422063,
+      "sha256": "310b51cff12e1d5ce5f135c558a82e2550427da5465bbd16c9ff9b05e63ee3d9",
+      "license": "MIT",
+      "sourceCommit": "8f79d39391b46d6dbf1800fb68b8212a21d5ee2e"
+    },
+    "openssl-dev": {
+      "version": "3.5.9-r1",
+      "bytes": 365989,
+      "sha256": "6a5734c3a00cf03aaa9cb0f4ff8c6d12d3b0c0c5f1490a3491eaf13a16ae044c",
+      "license": "Apache-2.0",
+      "sourceCommit": "0f4c7e8d0f5f7cebbdc2156eca4391080b732bf2",
+      "qualificationBuildOnly": true
+    },
+    "pkgconf": {
+      "version": "2.5.1-r0",
+      "bytes": 53905,
+      "sha256": "20cc47b76b82e9424a35ecc4fdd7bd904ef49ada1684214910fae31bc0cab737",
+      "license": "ISC",
+      "sourceCommit": "c6f80aa8e59c70d19e2d556c526f151656058536"
+    },
+    "zstd-libs": {
+      "version": "1.6.0-r1",
+      "bytes": 347838,
+      "sha256": "69243fd7b0633f20fee47ccf566ecfe2802a7a9d18700f10abc54aa8060774ab",
+      "license": "BSD-3-Clause OR GPL-2.0-or-later",
+      "sourceCommit": "8875de0237da8c118a74218f07ab60adf722e419"
+    }
+  },
+  "libpq": {
+    "path": "/usr/lib/libpq.so.5.18",
+    "sha256": "356d5bcb8157e514a431d71571465bce51b6055dd9b796bffd45dc5bd0fdacc4",
+    "apiVersion": 180007
+  },
+  "postgresFixture": {
+    "image": "postgres:17.9@sha256:66b6a97eac1771fc78bd201b918b4253859f436c6913aeede97bd5366cce89ae",
+    "config": "sha256:c148bd49b77e76fd6359983f181276d33950565ea8a6eaf6e754b16139dc03d8",
+    "serverVersion": 170009
+  }
+}
