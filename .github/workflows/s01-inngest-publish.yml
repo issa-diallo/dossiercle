@@ -1,0 +1,86 @@
+name: Publish qualified S01 Inngest to GHCR
+
+on:
+  workflow_dispatch:
+    inputs:
+      manifest:
+        description: Approved Inngest amd64 manifest digest (sha256-prefixed)
+        type: string
+        required: true
+      receipt_sha256:
+        description: SHA-256 of the approved redistribution receipt (64 lowercase hex digits)
+        type: string
+        required: true
+
+permissions: {}
+
+concurrency:
+  group: s01-inngest-publication
+  cancel-in-progress: false
+
+env:
+  EXPECTED_MANIFEST: ${{ inputs.manifest }}
+  EXPECTED_RECEIPT_SHA256: ${{ inputs.receipt_sha256 }}
+  REDISTRIBUTION_RECEIPT: ${{ vars.S01_INNGEST_REDISTRIBUTION_RECEIPT }}
+  SYFT_CHECK_FOR_APP_UPDATE: 'false'
+
+jobs:
+  qualify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    outputs:
+      qualification: ${{ steps.candidate.outputs.qualification }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Qualify exact Inngest image
+        id: candidate
+        shell: bash
+        run: |
+          umask 077
+          python3 infra/images/s01-inngest/qualify.py qualify-publication
+
+  publish:
+    needs: qualify
+    if: github.repository == 'issa-diallo/dossiercle' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    permissions:
+      packages: write
+    env:
+      READ_ONLY_QUALIFICATION: ${{ needs.qualify.outputs.qualification }}
+    steps:
+      - name: Fetch exact public main source anonymously
+        shell: bash
+        env:
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_CONFIG_NOSYSTEM: '1'
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          test "$GITHUB_REPOSITORY" = 'issa-diallo/dossiercle'
+          test "$GITHUB_REPOSITORY_ID" = '1393774761'
+          test "$GITHUB_EVENT_NAME" = 'workflow_dispatch'
+          test "$GITHUB_REF" = 'refs/heads/main'
+          test "$GITHUB_SHA" = "$GITHUB_WORKFLOW_SHA"
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          git init --quiet
+          git -c credential.helper= -c http.followRedirects=false -c http.sslVerify=true fetch \
+            --no-tags --depth=1 https://github.com/issa-diallo/dossiercle.git "$GITHUB_SHA"
+          git checkout --quiet --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Reproduce the qualified OCI on this runner
+        shell: bash
+        run: |
+          umask 077
+          python3 infra/images/s01-inngest/qualify.py reproduce
+      - name: Copy and verify the private GHCR image
+        shell: bash
+        env:
+          S01_INNGEST_PACKAGE_TOKEN: ${{ github.token }}
+        run: |
+          umask 077
+          python3 infra/images/s01-inngest/qualify.py publish
