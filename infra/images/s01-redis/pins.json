@@ -1,0 +1,85 @@
+{
+  "platform": "linux/amd64",
+  "parent": {
+    "repository": "library/redis",
+    "tag": "7.4.12-alpine3.22",
+    "index": "sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe",
+    "manifest": "sha256:e4ee3e03ce8f75471f40937a7c6b2b0e500390b6812fcdf5cb32c01295ded446",
+    "config": "sha256:bb8953020f6597e47d5d699a9910a25d77a69608dbd58e0f722940598ed85fc0",
+    "source": "https://github.com/redis/docker-library-redis/tree/346d38e447b5f2266de15081b60f952448c93594/alpine"
+  },
+  "alpine": {
+    "series": "3.22",
+    "architecture": "x86_64",
+    "repository": "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/x86_64",
+    "sourceDateEpoch": 1795591278,
+    "advisory": "CVE-2026-124709",
+    "version": "3.5.9-r2",
+    "previousVersion": "3.5.9-r0",
+    "packages": {
+      "libcrypto3": {
+        "bytes": 1986919,
+        "sha256": "931ac2f8cd696a47221b6317f650eb5e0ed5bf8f04d34ae7b9573027801d3544",
+        "library": "usr/lib/libcrypto.so.3",
+        "librarySha256": "b3250a94f401682202fa4608f8cd0cf3d4fb7258e0142442236c4ba7ad40d61d"
+      },
+      "libssl3": {
+        "bytes": 383787,
+        "sha256": "678f241a05f34858762790eac31599def62e3963702d13c62b0aa4720681fea1",
+        "library": "usr/lib/libssl.so.3",
+        "librarySha256": "1888206eede33d17b0ce7ce6dc7ecf4031f87a2fffe7c28fb39be5069e82d0af"
+      }
+    }
+  },
+  "opensslSources": {
+    "apkbuild": {
+      "url": "https://raw.githubusercontent.com/alpinelinux/aports/3cefad79d0837f496b0ff75f3ac041c1033f867c/main/openssl/APKBUILD",
+      "bytes": 8007,
+      "sha256": "17ffb3ca0ad760fa51bec74c20698829740a0289039ad0164e982662b819431e"
+    },
+    "license": {
+      "url": "https://raw.githubusercontent.com/openssl/openssl/openssl-3.5.9/LICENSE.txt",
+      "bytes": 10175,
+      "sha256": "7d5450cb2d142651b8afa315b5f238efc805dad827d91ba367d8516bc9d49e7a"
+    }
+  },
+  "buildkit": "moby/buildkit:v0.35.1@sha256:7583a0667093d941826bcd1d2878d6a360dfd08a82c93e6d6a6f6cce78801e12",
+  "trivy": {
+    "version": "0.76.1",
+    "url": "https://github.com/aquasecurity/trivy/releases/download/v0.76.1/trivy_0.76.1_Linux-64bit.tar.gz",
+    "sha256": "c7cbe3137fb8a48a17574bede3dd6beb16742d1e9772929940fc90082c39d9c0",
+    "databases": {
+      "vulnerability": {
+        "repository": "ghcr.io/aquasecurity/trivy-db",
+        "tag": "2"
+      },
+      "java": {
+        "repository": "ghcr.io/aquasecurity/trivy-java-db",
+        "tag": "1"
+      }
+    }
+  },
+  "syft": {
+    "version": "1.55.0",
+    "url": "https://github.com/anchore/syft/releases/download/v1.55.0/syft_1.55.0_linux_amd64.tar.gz",
+    "sha256": "bb65249542db5fedeeb4d3f9b018b75e7264dbfbbb10486f044581a92f90490d"
+  },
+  "notices": {
+    "redis": {
+      "url": "https://raw.githubusercontent.com/redis/redis/7.4.12/LICENSE.txt",
+      "bytes": 37493,
+      "sha256": "abffee3703161c0a6a0cd7f635b2c1ebb3b81bd199e9d18ea89652d678ae4287"
+    },
+    "tzdata": {
+      "url": "https://raw.githubusercontent.com/eggert/tz/2026f/LICENSE",
+      "bytes": 252,
+      "sha256": "0613408568889f5739e5ae252b722a2659c02002839ad970a63dc5e9174b27cf",
+      "version": "2026f-r0"
+    },
+    "tzdataRecipe": {
+      "url": "https://raw.githubusercontent.com/alpinelinux/aports/ab5f4cab3da6422f90c404a16df1415092ef632e/main/tzdata/APKBUILD",
+      "bytes": 2936,
+      "sha256": "538089d73078522976629b0edc8c037ace9820b5546f7148de75ffb6f7d3366a"
+    }
+  }
+}
