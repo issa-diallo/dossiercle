@@ -1,0 +1,697 @@
+name: S01 Inngest candidate
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - .github/workflows/s01-inngest-candidate.yml
+      - infra/images/s01-inngest/Dockerfile
+      - infra/images/s01-inngest/pins.json
+permissions:
+  contents: read
+
+jobs:
+  qualify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Build, inspect and scan the candidate
+        shell: bash
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          SYFT_CHECK_FOR_APP_UPDATE: 'false'
+        run: |
+          umask 077
+          python3 - <<'PYTHON'
+          from collections import Counter
+          from concurrent.futures import ThreadPoolExecutor
+          from datetime import datetime, timedelta, timezone
+          import hashlib
+          import io
+          import json
+          import os
+          from pathlib import Path, PurePosixPath
+          import re
+          import secrets
+          import shutil
+          import subprocess
+          import tarfile
+          from tempfile import TemporaryDirectory
+          from urllib.parse import urlencode, urlsplit
+          from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+          class QualificationError(Exception):
+              pass
+
+          def require(condition, reason):
+              if not condition:
+                  raise QualificationError(reason)
+
+          def sha256(data):
+              return hashlib.sha256(data).hexdigest()
+
+          def verify_payload(data, limit, digest, label):
+              require(0 < len(data) <= limit, f"{label}: invalid size")
+              require(sha256(data) == digest.removeprefix("sha256:"), f"{label}: SHA-256 mismatch")
+
+          def verify_revision(current, expected):
+              require(re.fullmatch(r"[0-9a-f]{40}", expected) and current == expected, "Checkout differs from PR head")
+
+          class HttpsRedirect(HTTPRedirectHandler):
+              def redirect_request(self, request, response, code, message, headers, url):
+                  require(urlsplit(url).scheme == "https", "Non-HTTPS download redirect")
+                  redirected = super().redirect_request(request, response, code, message, headers, url)
+                  if redirected is not None and redirected.host != request.host:
+                      redirected.remove_header("Authorization")
+                  return redirected
+
+          def download(url, limit, headers=None):
+              require(urlsplit(url).scheme == "https", "Non-HTTPS download")
+              request = Request(url, headers=headers or {})
+              with build_opener(HttpsRedirect()).open(request, timeout=45) as response:
+                  require(response.status == 200, "Unexpected download status")
+                  data = response.read(limit + 1)
+              require(0 < len(data) <= limit, "Download exceeds its size bound")
+              return data
+
+          def registry(service, repository):
+              auth_host = "auth.docker.io" if service == "registry.docker.io" else "ghcr.io"
+              query = urlencode({"service": service, "scope": f"repository:{repository}:pull"})
+              token = json.loads(download(f"https://{auth_host}/token?{query}", 16384))["token"]
+              registry_host = "registry-1.docker.io" if service == "registry.docker.io" else service
+              headers = {
+                  "Authorization": f"Bearer {token}",
+                  "Accept": "application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json",
+              }
+
+              def read(kind, ref, limit=256 * 1024):
+                  return download(f"https://{registry_host}/v2/{repository}/{kind}/{ref}", limit, headers)
+
+              return read
+
+          def run(command, reason, log, allowed=(0,), timeout=600):
+              with log.open("wb") as output:
+                  result = subprocess.run(command, stdout=output, stderr=subprocess.STDOUT, timeout=timeout)
+              require(result.returncode in allowed, f"{reason}: process exit {result.returncode}")
+              return result.returncode
+
+          def install_tool(tool, pin, target):
+              data = download(pin["url"], 128 * 1024 * 1024)
+              verify_payload(data, 128 * 1024 * 1024, pin["sha256"], tool)
+              with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
+                  members = [member for member in archive if member.name.removeprefix("./") == tool]
+                  require(len(members) == 1 and members[0].isfile() and 0 < members[0].size <= 256 * 1024 * 1024,
+                          f"{tool}: invalid executable member")
+                  with archive.extractfile(members[0]) as executable, target.open("xb") as output:
+                      shutil.copyfileobj(executable, output)
+              target.chmod(0o700)
+
+          def platform_manifest(index):
+              descriptors = [item for item in index["manifests"] if
+                             item.get("platform", {}).get("os") == "linux"
+                             and item.get("platform", {}).get("architecture") == "amd64"]
+              require(len(descriptors) == 1, "Expected one Linux amd64 manifest")
+              return descriptors[0]
+
+          def layout_blob(layout, descriptor, limit):
+              digest, size = descriptor["digest"], descriptor["size"]
+              require(re.fullmatch(r"sha256:[0-9a-f]{64}", digest) and 0 < size <= limit,
+                      "Invalid OCI blob descriptor")
+              path = layout / "blobs" / "sha256" / digest.split(":")[1]
+              require(path.is_file() and not path.is_symlink() and path.stat().st_size == size, "Invalid OCI blob")
+              data = path.read_bytes()
+              verify_payload(data, limit, digest, "OCI blob")
+              return data
+
+          def aware_timestamp(metadata, field):
+              raw = metadata.get(field)
+              require(isinstance(raw, str) and raw, f"Missing Trivy DB timestamp: {field}")
+              try:
+                  value = datetime.fromisoformat(raw)
+              except ValueError as error:
+                  raise QualificationError(f"Invalid Trivy DB timestamp: {field}") from error
+              require(value.utcoffset() is not None, f"Trivy DB timestamp lacks a timezone: {field}")
+              return value
+
+          def verify_db_freshness(metadata, now, version=2):
+              updated = aware_timestamp(metadata, "UpdatedAt")
+              next_update = aware_timestamp(metadata, "NextUpdate")
+              require(metadata["Version"] == version and timedelta(0) <= now - updated <= timedelta(hours=24)
+                      and now < next_update, "Invalid or stale Trivy database")
+
+          def prepare_database(trivy, cache, log, pin, directory):
+              name = f"trivy-{directory}"
+              java = directory == "java-db"
+              schema = 1 if java else 2
+              repository = f"ghcr.io/aquasecurity/{name}"
+              require(pin == {"repository": repository, "tag": str(schema)}, "Unexpected Trivy database source")
+              raw = registry("ghcr.io", f"aquasecurity/{name}")("manifests", pin["tag"])
+              layers = json.loads(raw)["layers"]
+              media = "javadb" if java else "db"
+              require(len(layers) == 1 and layers[0]["mediaType"] == f"application/vnd.aquasec.trivy.{media}.layer.v1.tar+gzip",
+                      "Unexpected Trivy DB manifest")
+              reference = f"{repository}@sha256:{sha256(raw)}"
+              download = ["--java-db-repository", reference, "--download-java-db-only"] if java else [
+                  "--db-repository", reference, "--download-db-only",
+              ]
+              run(trivy + download, f"Download pinned {name} database", log)
+              metadata = json.loads((cache / directory / "metadata.json").read_bytes())
+              verify_db_freshness(metadata, datetime.now(timezone.utc), schema)
+              return {"reference": reference, "schema": schema, "updatedAt": metadata["UpdatedAt"],
+                      "nextUpdate": metadata["NextUpdate"]}
+
+          def public_label(value, limit=256):
+              require(isinstance(value, str) and value.isprintable() and len(value) <= limit,
+                      "Invalid public inventory label")
+              return value
+
+          def sbom_projection(sbom):
+              packages = []
+              for component in sbom["components"]:
+                  purl = component.get("purl")
+                  if component.get("type") == "file" or not purl:
+                      continue
+                  require(purl.startswith("pkg:"), "Unexpected SBOM package URL")
+                  declarations = []
+                  for item in component.get("licenses", []):
+                      if "expression" in item:
+                          declarations.append({"expression": public_label(item["expression"])})
+                      elif "license" in item:
+                          declarations.append({key: public_label(item["license"][key])
+                                               for key in ("id", "name") if item["license"].get(key)})
+                  packages.append({"name": public_label(component["name"]),
+                                   "version": public_label(component["version"]),
+                                   "purl": public_label(purl, 2048), "licenses": declarations})
+              require(packages, "Missing SBOM package identities")
+              return packages
+
+          def apk_inventory(packages):
+              packages = sorted((p["name"], p["version"]) for p in packages if p["purl"].startswith("pkg:apk/"))
+              require(packages and len(packages) == len(set(packages)), "Missing or duplicate APK inventory")
+              return packages
+
+          LEVELS = "UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL"
+          BUILD_ENV = {
+              "HOME": "/source/.s01/home",
+              "TMPDIR": "/source/.s01/tmp",
+              "CI": "true",
+              "TZ": "UTC",
+              "LC_ALL": "C.UTF-8",
+              "NPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS": "false",
+              "NODE_OPTIONS": "--max-old-space-size=3072",
+              "GOMAXPROCS": "3",
+              "GOENV": "off",
+              "GOPROXY": "off",
+              "GOSUMDB": "off",
+              "GOTOOLCHAIN": "local",
+              "GOOS": "linux",
+              "GOARCH": "amd64",
+              "CGO_ENABLED": "0",
+              "GOCACHE": "/source/.s01/go-cache",
+              "GOPATH": "/source/.s01/go-path",
+              "PATH": "/tools/go/bin:/tools/node/bin:/usr/bin:/bin",
+          }
+
+
+          def checked_download(pin, name):
+              data = download(pin["url"], pin["bytes"])
+              require(len(data) == pin["bytes"], f"{name}: size mismatch")
+              verify_payload(data, pin["bytes"], pin["sha256"], name)
+              return data
+
+
+          def checked_archive(pin, path):
+              require(urlsplit(pin["url"]).scheme == "https", "Non-HTTPS archive download")
+              digest = hashlib.sha256()
+              size = 0
+              with build_opener(HttpsRedirect()).open(pin["url"], timeout=90) as source, path.open("xb") as target:
+                  while chunk := source.read(1024 * 1024):
+                      size += len(chunk)
+                      require(size <= pin["bytes"], "Archive exceeds its pinned size")
+                      digest.update(chunk)
+                      target.write(chunk)
+              require(size == pin["bytes"] and digest.hexdigest() == pin["sha256"], "Archive digest mismatch")
+
+
+          def unpack(archive, target, log, strip=0, subtree=None):
+              target.mkdir(exist_ok=True)
+              command = ["tar", "--no-same-owner", "--no-same-permissions", "--extract",
+                         "--file", str(archive), "--strip-components", str(strip),
+                         "--directory", str(target)]
+              if subtree:
+                  command += ["--wildcards", subtree]
+              run(command, "Extract pinned archive", log)
+
+
+          def read_pinned_image(pin, layout=None):
+              read = registry("registry.docker.io", pin["repository"])
+              index = read("manifests", pin["index"])
+              verify_payload(index, 256 * 1024, pin["index"], "Official image index")
+              descriptor = platform_manifest(json.loads(index))
+              require(descriptor["digest"] == pin["manifest"], "Official image platform pin mismatch")
+              manifest = read("manifests", pin["manifest"])
+              verify_payload(manifest, descriptor["size"], pin["manifest"], "Official image manifest")
+              manifest_data = json.loads(manifest)
+              config = manifest_data["config"]
+              require(config["digest"] == pin["config"], "Official image config pin mismatch")
+              config_data = read("blobs", config["digest"])
+              verify_payload(config_data, config["size"], pin["config"], "Official image config")
+              result = json.loads(config_data)
+              require((result["os"], result["architecture"]) == ("linux", "amd64"),
+                      "Official image platform mismatch")
+              if layout:
+                  blobs = layout / "blobs/sha256"
+                  blobs.mkdir(parents=True)
+                  (blobs / descriptor["digest"].removeprefix("sha256:")).write_bytes(manifest)
+                  (blobs / config["digest"].removeprefix("sha256:")).write_bytes(config_data)
+                  layers = manifest_data["layers"]
+                  require(0 < sum(item["size"] for item in layers) <= 32 * 1024 * 1024,
+                          "Official parent image layers exceed limit")
+                  for item in layers:
+                      data = read("blobs", item["digest"], item["size"])
+                      verify_payload(data, item["size"], item["digest"], "Official image layer")
+                      (blobs / item["digest"].removeprefix("sha256:")).write_bytes(data)
+                  (layout / "oci-layout").write_text('{"imageLayoutVersion":"1.0.0"}')
+                  (layout / "index.json").write_text(json.dumps({"schemaVersion": 2, "manifests": [descriptor]}))
+              return result
+
+
+          def image_ref(pin):
+              return f"docker.io/{pin['repository']}:{pin['tag']}@{pin['manifest']}"
+
+
+          def materialize_inputs(work, pins):
+              archives = work / "archives"
+              archives.mkdir()
+              declarations = {"source": pins["source"]["archive"]}
+              declarations.update({name: pin["archive"] for name, pin in pins["toolchains"].items()})
+              for name, pin in declarations.items():
+                  (archives / name).write_bytes(checked_download(pin, name))
+              checked_archive(pins["source"]["website"]["archive"], archives / "website")
+
+              tools = work / "tools"
+              tools.mkdir()
+              log = work / "unpack.log"
+              for name, directory in {"go": "go", "node": "node", "pnpm": "pnpm"}.items():
+                  unpack(archives / name, tools / directory, log, strip=1)
+
+              packages = work / "packages"
+              packages.mkdir()
+              alpine = pins["alpine"]
+              for name, pin in alpine["packages"].items():
+                  name_version = f"{name}-{pin['version']}.apk"
+                  url = f"{alpine['repo']}/{name_version}"
+                  (packages / name_version).write_bytes(checked_download({"url": url, **pin}, name))
+              for name, pin in pins["notices"].items():
+                  checked_download(pin, name)
+
+
+          def compile_in_container(work, source, pins, network, shell, log):
+              environment = {**BUILD_ENV, "SOURCE_DATE_EPOCH": str(pins["sourceDateEpoch"])}
+              options = [
+                  "docker", "run", "--rm", "--init", "--platform", pins["platform"],
+                  "--user", f"{os.getuid()}:{os.getgid()}", "--read-only", "--cap-drop", "ALL",
+                  "--security-opt", "no-new-privileges", "--network", network, "--workdir", "/source/ui",
+                  "--mount", f"type=bind,source={source},target=/source",
+                  "--mount", f"type=bind,source={work / 'tools'},target=/tools,readonly",
+              ]
+              for name, value in environment.items():
+                  options.extend(["--env", f"{name}={value}"])
+              run(options + [image_ref(pins["compilerImage"]), "/bin/sh", "-ec", shell],
+                  f"Compiler step in {network} network mode", log, timeout=1800)
+
+
+          def source_tree(work, pins, name):
+              source = work / name
+              unpack(work / "archives/source", source, work / f"{name}-unpack.log", strip=1)
+              website = source / "internal/embeddocs/website"
+              unpack(work / "archives/website", website, work / f"{name}-website.log",
+                     strip=1, subtree="*/pages/docs/*")
+              require(any((website / "pages/docs").iterdir()), "Missing embedded docs from pinned gitlink")
+              for path, digest in pins["source"]["files"].items():
+                  require(sha256((source / path).read_bytes()) == digest, f"{path}: unexpected source")
+              for path in (".s01/home", ".s01/tmp", ".s01/output"):
+                  (source / path).mkdir(parents=True)
+              return source
+
+
+          def normalize_prerendered_shell(shell, epoch):
+              # TanStack serializes live Date.now() into its static root-route hydration state.
+              # Fix that one timestamp before embedding, without rewriting any generated asset.
+              marker = rb'(i:"__root__\x00",u:)[0-9]{13}(?=,s:"success",ssr:!0)'
+              replacement = str(epoch * 1000).encode()
+              require(re.fullmatch(rb"[0-9]{13}", replacement), "Invalid source build epoch")
+              output, count = re.subn(marker, lambda match: match[1] + replacement, shell.read_bytes())
+              require(count == 1, "Expected one TanStack prerender timestamp in the upstream shell")
+              shell.write_bytes(output)
+
+
+          def build_binary(work, source, pins):
+              toolchain = pins["toolchains"]
+              version = pins["source"]["version"]
+              commit = pins["source"]["commit"]
+              require(re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version) and re.fullmatch(r"[0-9a-f]{40}", commit),
+                      "Inngest version/commit pins malformed")
+              for pin in toolchain.values():
+                  require(re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", pin["version"]), "Malformed toolchain version")
+
+              script = f"""
+              test "$(node --version)" = v{toolchain["node"]["version"]}
+              test "$(node /tools/pnpm/bin/pnpm.cjs --version)" = {toolchain["pnpm"]["version"]}
+              test "$(go version)" = 'go version go{toolchain["go"]["version"]} linux/amd64'
+              node /tools/pnpm/bin/pnpm.cjs install --offline --frozen-lockfile --ignore-scripts --store-dir=/source/.s01/store
+              node /tools/pnpm/bin/pnpm.cjs --filter @inngest/dev-server-ui run build
+              """
+              compile_in_container(work, source, pins, "none", script, work / f"{source.name}-ui.log")
+              output = source / "ui/apps/dev-server-ui/dist"
+              normalize_prerendered_shell(output / "client/_shell.html", pins["sourceDateEpoch"])
+              shutil.copytree(output, source / "pkg/devserver/static", dirs_exist_ok=True)
+
+              script = f"""
+              cd /source
+              go build -p 3 -mod=vendor -trimpath -buildvcs=false \
+                -ldflags='-s -w -X github.com/inngest/inngest/pkg/inngest/version.Version={version} -X github.com/inngest/inngest/pkg/inngest/version.Hash={commit[:7]}' \
+                -o .s01/output/inngest ./cmd
+              go version -m .s01/output/inngest > .s01/output/go-version.txt
+              """
+              compile_in_container(work, source, pins, "none", script, work / f"{source.name}-compile.log")
+              for path, digest in pins["source"]["files"].items():
+                  require(sha256((source / path).read_bytes()) == digest, f"{path}: source changed during build")
+              output = source / ".s01/output"
+              metadata = (output / "go-version.txt").read_text()
+              require(f"go{toolchain['go']['version']}\n" in metadata
+                      and "\tbuild\tCGO_ENABLED=0" in metadata and "\tbuild\tGOARCH=amd64" in metadata
+                      and "\tbuild\tGOOS=linux" in metadata, "Unexpected Go executable metadata")
+              binary = output / "inngest"
+              elf_headers = subprocess.check_output(["readelf", "-lW", str(binary)], text=True)
+              require("INTERP" not in elf_headers and "Requesting program interpreter" not in elf_headers,
+                      "Inngest binary requires a dynamic program interpreter")
+
+              assets = source / "pkg/devserver/static/client"
+              files = {
+                  path.relative_to(assets).as_posix(): sha256(path.read_bytes())
+                  for path in sorted(assets.rglob("*")) if path.is_file()
+              }
+              shell = (assets / "_shell.html").read_text()
+              scripts = re.findall(r'["\'](/assets/[A-Za-z0-9_.-]+\.js)["\']', shell)
+              require(scripts and all(asset.removeprefix("/") in files for asset in scripts),
+                      "Original UI shell is missing generated JavaScript")
+              return binary, {
+                  "binarySha256": sha256(binary.read_bytes()), "goVersion": toolchain["go"]["version"],
+                  "staticLinuxAmd64": True, "assets": len(files),
+                  "prerenderEpoch": pins["sourceDateEpoch"],
+                  "assetManifestSha256": sha256(json.dumps(files, sort_keys=True).encode()),
+                  "uiScript": scripts[0], "uiScriptSha256": files[scripts[0].removeprefix("/")],
+              }
+
+
+          def compile_twice(work, pins):
+              primary = source_tree(work, pins, "primary")
+              repeat = source_tree(work, pins, "repeat")
+              # Fetch only the integrity-locked pnpm store before entering the offline build.
+              compile_in_container(work, primary, pins, "bridge",
+                                   "node /tools/pnpm/bin/pnpm.cjs fetch --frozen-lockfile --ignore-scripts "
+                                   "--config.registry=https://registry.npmjs.org/ --store-dir=/source/.s01/store",
+                                   work / "pnpm-fetch.log")
+              shutil.copytree(primary / ".s01/store", repeat / ".s01/store", symlinks=True)
+              for virtual_store in (primary / "ui/node_modules", repeat / "ui/node_modules"):
+                  if virtual_store.exists():
+                      shutil.rmtree(virtual_store)
+              def clean_build(source):
+                  result = build_binary(work, source, pins)
+                  for path in ("ui/node_modules", ".s01/store", ".s01/go-cache"):
+                      shutil.rmtree(source / path)
+                  return result
+
+              with ThreadPoolExecutor(max_workers=2) as builds:
+                  (first, proof), (second, repeat_proof) = builds.map(clean_build, (primary, repeat))
+              require(proof == repeat_proof, "Clean upstream source builds disagree")
+              return (first, second), proof
+
+
+          def export_image(work, pins, binary, recipe, label, tag):
+              context = work / f"{label}-context"
+              context.mkdir()
+              shutil.copyfile(recipe, context / "Dockerfile")
+              shutil.copyfile(binary, context / "inngest")
+              shutil.copyfile(work / "primary/LICENSE.md", context / "LICENSE.md")
+              shutil.copytree(work / "packages", context / "packages")
+              layout = work / f"{label}-oci"
+              archive = work / f"{label}.tar"
+              builder = f"s01-inngest-{label}-{secrets.token_hex(6)}"
+              log = work / f"{label}-image.log"
+              run(["docker", "buildx", "create", "--name", builder, "--driver", "docker-container",
+                   "--driver-opt", f"image={pins['buildkit']}"], "Create pinned builder", log)
+              try:
+                  run(["docker", "buildx", "build", "--builder", builder, "--platform", pins["platform"],
+                       "--network", "none", "--no-cache", "--provenance=false", "--sbom=false",
+                       "--build-arg", f"PARENT_IMAGE={image_ref(pins['parent'])}",
+                       "--build-arg", f"SOURCE_DATE_EPOCH={pins['sourceDateEpoch']}",
+                       "--output", f"type=oci,tar=false,rewrite-timestamp=true,dest={layout}",
+                       "--output", f"type=docker,name={tag},rewrite-timestamp=true,dest={archive}",
+                       str(context)], f"Build {label} OCI", log, timeout=1200)
+              finally:
+                  run(["docker", "buildx", "rm", builder], "Remove ephemeral builder", work / f"{label}-cleanup.log")
+              return layout, archive
+
+
+          def check_payload_layer(layout, descriptor, filenames):
+              raw = layout_blob(layout, descriptor, 256 * 1024 * 1024)
+              found = {}
+              with tarfile.open(fileobj=io.BytesIO(raw), mode="r|*") as archive:
+                  for member in archive:
+                      name = str(PurePosixPath(member.name))
+                      require(not name.endswith(".apk") and name != "var/log/apk.log", "APK or log leaked into the image")
+                      if name in filenames:
+                          require(member.isfile() and 0 < member.size <= 256 * 1024 * 1024, "Unexpected image payload")
+                          require(name not in found, "Unexpected repeated path in the image payload")
+                          found[name] = sha256(archive.extractfile(member).read())
+              return found
+
+
+          def identify_image(layout, parent, pins, executable):
+              index = (layout / "index.json").read_bytes()
+              platform = platform_manifest(json.loads(index))
+              manifest = json.loads(layout_blob(layout, platform, 256 * 1024))
+              config = json.loads(layout_blob(layout, manifest["config"], 256 * 1024))
+              require((config["os"], config["architecture"]) == ("linux", "amd64"), "Unexpected output platform")
+              expected_config = {**parent["config"], "Cmd": ["inngest"], "ArgsEscaped": True}
+              require(config["config"] == expected_config, "Unexpected image config")
+              require(config["rootfs"]["diff_ids"][:-3] == parent["rootfs"]["diff_ids"],
+                      "Expected only APK, binary and notice layers")
+              expected = {"bin/inngest": executable["binarySha256"],
+                          "usr/share/licenses/inngest/LICENSE.md": pins["source"]["files"]["LICENSE.md"]}
+              expected.update({pin["path"]: pin["installedSha256"] for pin in pins["alpine"]["packages"].values()
+                               if "path" in pin})
+              found = {}
+              for layer in manifest["layers"][-3:]:
+                  rows = check_payload_layer(layout, layer, expected)
+                  require(not found.keys() & rows.keys(), "An expected file was overwritten")
+                  found.update(rows)
+              require(found == expected, "Image payload differs from verified notice, OpenSSL pins, or executable")
+              identity = {"index": "sha256:" + sha256(index), "manifest": platform["digest"],
+                          "config": manifest["config"]["digest"],
+                          "layers": [row["digest"] for row in manifest["layers"]]}
+              return identity, config["rootfs"]["diff_ids"]
+
+
+          def docker_result(*arguments, allowed=(0,)):
+              result = subprocess.run(["docker", *arguments], capture_output=True, timeout=150)
+              require(result.returncode in allowed, f"Docker {arguments[0]} failed (exit {result.returncode})")
+              return result.stdout
+
+
+          def smoke_mode(image, ui_script, enabled):
+              command = ["inngest", "start", "--host", "127.0.0.1", "--port", "8288",
+                         "--sqlite-dir", "/tmp/s01", "--queue-workers", "5",
+                         "--event-key", f"s01-fixture-{secrets.token_hex(12)}",
+                         "--signing-key", secrets.token_hex(32)]
+              if not enabled:
+                  command.append("--no-ui")
+              container = docker_result("create", "--pull", "never", "--network", "none", "--read-only",
+                                        "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+                                        "--tmpfs", "/tmp:rw,nosuid,nodev", "--env", "HOME=/tmp",
+                                        image, "/bin/sh", "-ec", 'mkdir -p /tmp/s01 && exec "$@"',
+                                        "s01-inngest", *command).decode().strip()
+              try:
+                  docker_result("start", container)
+                  base = "http://127.0.0.1:8288"
+                  result = docker_result(
+                      "exec", container, "/bin/sh", "-ec",
+                      'i=0; until wget -q -T 2 -O /dev/null "$1/health"; do '
+                      'i=$((i+1)); test "$i" -lt 30; sleep 1; done; '
+                      'test -s /etc/ssl/certs/ca-certificates.crt; test -r /usr/share/zoneinfo/UTC; '
+                      'test -s /usr/share/licenses/inngest/LICENSE.md; echo healthy',
+                      "s01-smoke", base)
+                  require(result.strip() == b"healthy", "Inngest readiness check failed")
+                  if enabled:
+                      page = docker_result("exec", container, "wget", "-q", "-T", "2", "-O", "-", base)
+                      require(ui_script["uiScript"].encode() in page, "Inngest UI is not the rebuilt shell")
+                      asset = docker_result("exec", container, "wget", "-q", "-T", "2", "-O", "-",
+                                            base + ui_script["uiScript"])
+                      require(sha256(asset) == ui_script["uiScriptSha256"], "Inngest did not serve the rebuilt UI asset")
+                  else:
+                      docker_result("exec", container, "/bin/sh", "-ec",
+                                    'for path in / /v0/gql; do '
+                                    'if response=$(wget -S -T 2 -O /dev/null "$1$path" 2>&1); then exit 1; fi; '
+                                    'printf "%s\n" "$response" | grep -Eq "HTTP/[0-9.]+ 404"; done',
+                                    "s01-smoke", base)
+              finally:
+                  docker_result("rm", "--force", container)
+
+
+          def smoke_image(archive, tag, identity, layers, compiled, pins):
+              docker_result("image", "load", "--input", str(archive))
+              try:
+                  [loaded] = json.loads(docker_result("image", "inspect", tag))
+                  require(loaded["Id"] == identity["config"] and loaded["RootFS"]["Layers"] == layers,
+                          "The smoke image does not match the scanned OCI")
+                  version = docker_result("run", "--rm", "--pull", "never", "--network", "none",
+                                          identity["config"], "inngest", "--version")
+                  require(pins["source"]["version"].encode() in version, "Inngest CLI version mismatch")
+                  smoke_mode(identity["config"], compiled, enabled=True)
+                  smoke_mode(identity["config"], compiled, enabled=False)
+              finally:
+                  docker_result("image", "rm", tag)
+
+
+          def scan_target(work, tools, label, image, layout, expected_config):
+              sbom_path = work / f"{label}-sbom.json"
+              summary = {}
+              run([str(tools["syft"]), f"oci-dir:{layout}", "--platform", "linux/amd64",
+                   "-o", f"cyclonedx-json={sbom_path}"], f"{label} SBOM", work / "syft.log")
+              sbom = sbom_path.read_bytes()
+              summary["sbomSha256"] = sha256(sbom)
+              summary["sbomPackages"] = sbom_projection(json.loads(sbom))
+              for scanner, field in {"vuln": "Vulnerabilities", "secret": "Secrets", "license": "Licenses"}.items():
+                  raw = work / f"{label}-{scanner}.json"
+                  options = ["--scanners", scanner, "--severity", LEVELS, "--exit-code", "42",
+                             "--skip-db-update", "--skip-java-db-update", "--offline-scan",
+                             "--skip-check-update", "--skip-version-check", "--disable-telemetry",
+                             "--ignorefile", "/dev/null", "--format", "json", "--output", str(raw)]
+                  if scanner == "vuln":
+                      options += ["--list-all-pkgs", "--ignore-unfixed=false"]
+                  if scanner == "license":
+                      options.append("--license-full")
+                  status = run(tools["trivy"] + options + ["--input", str(layout)],
+                               f"{label} {scanner}", work / "trivy.log", (0, 42))
+                  content = raw.read_bytes()
+                  data = json.loads(content)
+                  require(data["SchemaVersion"] == 2 and data["ArtifactType"] == "container_image"
+                          and data["Metadata"]["ImageID"] == expected_config, "Scanner identity differs")
+                  findings = [item for row in data.get("Results", []) for item in row.get(field, [])]
+                  require(bool(findings) == (status == 42), "Scanner results and exit code disagree")
+                  counts = Counter(public_label(item["Severity"]) for item in findings)
+                  require(not set(counts) - set(LEVELS.split(",")), "Unexpected scanner severity")
+                  summary[scanner] = {"exitCode": status, "counts": dict(counts),
+                                      "reportSha256": sha256(content)}
+                  if scanner == "vuln":
+                      summary[scanner]["advisories"] = sorted({
+                          public_label(item["VulnerabilityID"]) for item in findings
+                      })
+                      if label == "candidate":
+                          coverage = {row.get("Type") for row in data.get("Results", [])}
+                          require({"alpine", "gobinary"} <= coverage, "Candidate lacks Alpine or Go scan coverage")
+                  if scanner == "license":
+                      summary[scanner]["rows"] = [
+                          {key: public_label(item[key]) for key in ("PkgName", "Name", "Severity") if item.get(key)}
+                          for item in findings
+                      ]
+              return {"image": image, **summary}
+
+
+          def verify_candidate_scans(scans, pins):
+              scan = scans["candidate"]
+              require(not (scan["vuln"]["counts"].get("HIGH", 0) or scan["vuln"]["counts"].get("CRITICAL", 0)),
+                      "Candidate has HIGH or CRITICAL vulnerabilities")
+              require(scan["secret"]["exitCode"] == 0, "Candidate has secret findings")
+              baseline = dict(apk_inventory(scans["parent"]["sbomPackages"]))
+              expected = {**baseline, **{name: pin["version"] for name, pin in pins["alpine"]["packages"].items()}}
+              require(dict(apk_inventory(scan["sbomPackages"])) == expected, "Unexpected Alpine package inventory")
+              packages = scan["sbomPackages"]
+              require(any(item["purl"].startswith("pkg:golang/") for item in packages), "SBOM lacks Go dependency coverage")
+
+
+          def qualify(work, proof):
+              pins_path = Path("infra/images/s01-inngest/pins.json")
+              recipe = pins_path.with_name("Dockerfile")
+              pins = json.loads(pins_path.read_bytes())
+              head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+              verify_revision(head, os.environ["HEAD_SHA"])
+              require(pins["platform"] == "linux/amd64", "Unsupported platform")
+              proof.update(head=head, base=os.environ["BASE_SHA"],
+                           tree=subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], text=True).strip(),
+                           runId=os.environ["GITHUB_RUN_ID"], attempt=os.environ["GITHUB_RUN_ATTEMPT"],
+                           recipeSha256=sha256(recipe.read_bytes()), pinsSha256=sha256(pins_path.read_bytes()),
+                           source=pins["source"], platform=pins["platform"], compiler=pins["compilerImage"],
+                           parent=pins["parent"], noticeSources=pins["notices"],
+                           scannerPins={name: pins[name] for name in ("trivy", "syft")})
+              read_pinned_image(pins["compilerImage"])
+              parent_layout = work / "parent-oci"
+              parent_config = read_pinned_image(pins["parent"], parent_layout)
+              materialize_inputs(work, pins)
+              binaries, proof["compile"] = compile_twice(work, pins)
+              tag = f"s01-inngest-candidate:{secrets.token_hex(8)}"
+              primary = export_image(work, pins, binaries[0], recipe, "primary", tag)
+              repeat = export_image(work, pins, binaries[1], recipe, "repeat", tag)
+              identity, layers = identify_image(primary[0], parent_config, pins, proof["compile"])
+              require((identity, layers) == identify_image(repeat[0], parent_config, pins, proof["compile"]),
+                      "Two isolated builds produced different OCI identities")
+              proof["candidate"] = identity
+
+              tools = {}
+              for name in ("trivy", "syft"):
+                  install_tool(name, pins[name], work / name)
+                  tools[name] = work / name
+              cache = work / "trivy-cache"
+              tools["trivy"] = [str(tools["trivy"]), "--cache-dir", str(cache), "image"]
+              proof["databases"] = {
+                  key: prepare_database(tools["trivy"], cache, work / "db.log", pins["trivy"]["databases"][key], directory)
+                  for key, directory in (("vulnerability", "db"), ("java", "java-db"))
+              }
+              proof["scans"] = {
+                  "parent": scan_target(work, tools, "parent", pins["parent"]["manifest"],
+                                        parent_layout, pins["parent"]["config"]),
+                  "candidate": scan_target(work, tools, "candidate", identity["manifest"],
+                                           primary[0], identity["config"]),
+              }
+              verify_candidate_scans(proof["scans"], pins)
+              smoke_image(primary[1], tag, identity, layers, proof["compile"], pins)
+              proof["smoke"] = {"health": "PASS", "upstreamUi": "PASS", "noUi": "PASS",
+                                "caTimezoneAndNotice": "PASS", "hostPort": False, "persistence": "synthetic fixture"}
+
+
+          runner_temp = Path(os.environ["RUNNER_TEMP"])
+          proof = {"scope": "Proof-only Linux amd64 Inngest candidate, private test fixture"}
+          try:
+              with TemporaryDirectory(prefix="s01-inngest-", dir=runner_temp) as temporary:
+                  qualify(Path(temporary), proof)
+              proof["status"] = "PASS"
+          except QualificationError as error:
+              proof.update(status="BLOCKED", reason=str(error))
+          except (OSError, ValueError, KeyError, TypeError, tarfile.TarError, subprocess.SubprocessError) as error:
+              proof.update(status="ERROR", reason=type(error).__name__)
+          finally:
+              (runner_temp / "s01-inngest-evidence.json").write_text(json.dumps(proof, indent=2) + "\n")
+              with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a") as summary:
+                  summary.write("### S01 Inngest candidate\n\n")
+                  summary.write(f"**{proof['status']}** on {proof.get('head', 'unverified head')}.\n")
+                  if "reason" in proof:
+                      summary.write(f"\n{proof['reason']}\n")
+                  if "candidate" in proof:
+                      summary.write(f"\nManifest: `{proof['candidate']['manifest']}`\n")
+          raise SystemExit(0 if proof["status"] == "PASS" else 1)
+          PYTHON
+      - name: Retain sanitized candidate evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: s01-inngest-candidate-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/s01-inngest-evidence.json
+          if-no-files-found: error
+          retention-days: 7
