@@ -251,7 +251,7 @@
         "no-new-privileges:true"
       ],
       "restart": "no",
-      "image": "owasp/modsecurity-crs:4.25.2-nginx-202610051210-lts@sha256:01247f99c0bc5be6fd78705eababcb7b5873bdfdc1de3feadf6e202ef4519585",
+      "image": "owasp/modsecurity-crs:4.25.2-nginx-alpine-lts@sha256:165d66259d8acadc23e802b5286c93cc3c982588ae35609dd46b429163a61d83",
       "user": "${S01_UID}:${S01_GID}",
       "entrypoint": [
         "nginx"

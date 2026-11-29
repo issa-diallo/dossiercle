@@ -7,7 +7,7 @@
     "redis": "redis:7.4.8@sha256:3a7a8bb1ea5c3a1d341c8631b23664b077448417e04f5d5803938a6d3a868797",
     "keycloak": "quay.io/keycloak/keycloak:26.8.0@sha256:ad1b0f0fa4bb5eff10f7a78eaafbb6d65b25431c1f824b0710836d74373a7dfb",
     "inngest": "inngest/inngest:v1.46.0@sha256:4e8dfd6485e030be8d972ad0cfba1db5dbdab75b5ab19146111a4bf949ba48e8",
-    "ingress": "owasp/modsecurity-crs:4.25.2-nginx-202610051210-lts@sha256:01247f99c0bc5be6fd78705eababcb7b5873bdfdc1de3feadf6e202ef4519585",
+    "ingress": "owasp/modsecurity-crs:4.25.2-nginx-alpine-lts@sha256:165d66259d8acadc23e802b5286c93cc3c982588ae35609dd46b429163a61d83",
     "python": "python:3.12.13-slim@sha256:d657ab0ade19f404a6ccc883ab399540de667aff751748ce23c07330c5a89e64",
     "pythonBuilder": "python:3.12.13-bookworm@sha256:3cd9086bdb30f7c9bc08a3fa621d9842e0d3f6f9291aeb4677e0547817c10b12",
     "mailpit": "axllent/mailpit:v1.33.1@sha256:c95e8356f55b65520e8b7fd4d74d3e2d06e4a83513f639e316b1e592fbd52646"
