@@ -1,0 +1,1386 @@
+name: S01 Keycloak candidate
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - .github/workflows/s01-keycloak-candidate.yml
+      - infra/images/s01-keycloak/Dockerfile
+      - infra/images/s01-keycloak/pins.json
+permissions:
+  contents: read
+
+jobs:
+  qualify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install native browser prerequisites
+        run: sudo apt-get update -qq && sudo apt-get install -y libnss3-tools
+      - name: Build and qualify isolated Keycloak
+        shell: bash
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          SYFT_CHECK_FOR_APP_UPDATE: 'false'
+        run: |
+          umask 077
+          python3 - <<'PYTHON'
+          from collections import Counter
+          from datetime import datetime, timedelta, timezone
+          import hashlib
+          import io
+          import json
+          import os
+          from pathlib import Path, PurePosixPath
+          import re
+          import secrets
+          import shutil
+          import subprocess
+          import tarfile
+          from tempfile import TemporaryDirectory
+          from time import monotonic, sleep
+          from urllib.parse import urlencode, urlsplit
+          from urllib.request import HTTPRedirectHandler, Request, build_opener
+          import fnmatch
+          import zipfile
+          from typing import NamedTuple
+
+
+          class QualificationError(Exception):
+              pass
+
+
+          def require(condition, reason):
+              if not condition:
+                  raise QualificationError(reason)
+
+
+          def sha256(data):
+              return hashlib.sha256(data).hexdigest()
+
+
+          def verify_payload(data, limit, digest, label):
+              require(0 < len(data) <= limit, f"{label}: invalid size")
+              require(sha256(data) == digest.removeprefix("sha256:"), f"{label}: SHA-256 mismatch")
+
+
+          def verify_revision(current, expected):
+              require(re.fullmatch(r"[0-9a-f]{40}", expected) and current == expected, "Checkout differs from PR head")
+
+
+          class HttpsRedirect(HTTPRedirectHandler):
+              def redirect_request(self, request, response, code, message, headers, url):
+                  require(urlsplit(url).scheme == "https", "Non-HTTPS download redirect")
+                  redirected = super().redirect_request(request, response, code, message, headers, url)
+                  if redirected is not None and redirected.host != request.host:
+                      redirected.remove_header("Authorization")
+                  return redirected
+
+
+          def download(url, limit, headers=None):
+              require(urlsplit(url).scheme == "https", "Non-HTTPS download")
+              request = Request(url, headers=headers or {})
+              with build_opener(HttpsRedirect()).open(request, timeout=45) as response:
+                  require(response.status == 200, "Unexpected download status")
+                  data = response.read(limit + 1)
+              require(0 < len(data) <= limit, "Download exceeds its size bound")
+              return data
+
+
+          def registry(service, repository):
+              auth_host = "auth.docker.io" if service == "registry.docker.io" else "ghcr.io"
+              query = urlencode({"service": service, "scope": f"repository:{repository}:pull"})
+              token = json.loads(download(f"https://{auth_host}/token?{query}", 16384))["token"]
+              registry_host = "registry-1.docker.io" if service == "registry.docker.io" else service
+              headers = {
+                  "Authorization": f"Bearer {token}",
+                  "Accept": "application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json",
+              }
+
+              def read(kind, ref, limit=256 * 1024):
+                  return download(f"https://{registry_host}/v2/{repository}/{kind}/{ref}", limit, headers)
+
+              return read
+
+
+          def run(command, reason, log, allowed=(0,)):
+              with log.open("wb") as output:
+                  result = subprocess.run(command, stdout=output, stderr=subprocess.STDOUT, timeout=1800)
+              require(result.returncode in allowed, f"{reason}: process exit {result.returncode}")
+              return result.returncode
+
+
+          def install_tool(tool, pin, target):
+              data = download(pin["url"], 128 * 1024 * 1024)
+              verify_payload(data, 128 * 1024 * 1024, pin["sha256"], tool)
+              with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
+                  members = [member for member in archive if member.name.removeprefix("./") == tool]
+                  require(len(members) == 1 and members[0].isfile() and 0 < members[0].size <= 256 * 1024 * 1024,
+                          f"{tool}: invalid executable member")
+                  with archive.extractfile(members[0]) as executable, target.open("xb") as output:
+                      shutil.copyfileobj(executable, output)
+              target.chmod(0o700)
+
+
+          def platform_manifest(index):
+              descriptors = [item for item in index["manifests"] if
+                             item.get("platform", {}).get("os") == "linux"
+                             and item.get("platform", {}).get("architecture") == "amd64"]
+              require(len(descriptors) == 1, "Expected one Linux amd64 manifest")
+              return descriptors[0]
+
+
+          def layout_blob(layout, descriptor, limit):
+              digest, size = descriptor["digest"], descriptor["size"]
+              require(re.fullmatch(r"sha256:[0-9a-f]{64}", digest) and 0 < size <= limit,
+                      "Invalid OCI blob descriptor")
+              path = layout / "blobs" / "sha256" / digest.split(":")[1]
+              require(path.is_file() and not path.is_symlink() and path.stat().st_size == size, "Invalid OCI blob")
+              data = path.read_bytes()
+              verify_payload(data, limit, digest, "OCI blob")
+              return data
+
+
+          def aware_timestamp(metadata, field):
+              raw = metadata.get(field)
+              require(isinstance(raw, str) and raw, f"Missing Trivy DB timestamp: {field}")
+              try:
+                  value = datetime.fromisoformat(raw)
+              except ValueError as error:
+                  raise QualificationError(f"Invalid Trivy DB timestamp: {field}") from error
+              require(value.utcoffset() is not None, f"Trivy DB timestamp lacks a timezone: {field}")
+              return value
+
+
+          def verify_db_freshness(metadata, now, version=2):
+              updated = aware_timestamp(metadata, "UpdatedAt")
+              next_update = aware_timestamp(metadata, "NextUpdate")
+              require(metadata["Version"] == version and timedelta(0) <= now - updated <= timedelta(hours=24)
+                      and now < next_update, "Invalid or stale Trivy database")
+
+
+          def prepare_database(trivy, cache, log, pin, directory):
+              name = f"trivy-{directory}"
+              java = directory == "java-db"
+              schema = 1 if java else 2
+              repository = f"ghcr.io/aquasecurity/{name}"
+              require(pin == {"repository": repository, "tag": str(schema)}, "Unexpected Trivy database source")
+              raw = registry("ghcr.io", f"aquasecurity/{name}")("manifests", pin["tag"])
+              layers = json.loads(raw)["layers"]
+              media = "javadb" if java else "db"
+              require(len(layers) == 1 and layers[0]["mediaType"] == f"application/vnd.aquasec.trivy.{media}.layer.v1.tar+gzip",
+                      "Unexpected Trivy DB manifest")
+              reference = f"{repository}@sha256:{sha256(raw)}"
+              download = ["--java-db-repository", reference, "--download-java-db-only"] if java else [
+                  "--db-repository", reference, "--download-db-only",
+              ]
+              run(trivy + download, f"Download pinned {name} database", log)
+              metadata = json.loads((cache / directory / "metadata.json").read_bytes())
+              verify_db_freshness(metadata, datetime.now(timezone.utc), schema)
+              return {"reference": reference, "schema": schema, "updatedAt": metadata["UpdatedAt"],
+                      "nextUpdate": metadata["NextUpdate"]}
+
+
+          def public_label(value, limit=256):
+              require(isinstance(value, str) and value.isprintable() and len(value) <= limit,
+                      "Invalid public inventory label")
+              return value
+
+
+          def sbom_projection(sbom):
+              packages = []
+              for component in sbom["components"]:
+                  purl = component.get("purl")
+                  if component.get("type") == "file" or not purl:
+                      continue
+                  require(purl.startswith("pkg:"), "Unexpected SBOM package URL")
+                  declarations = []
+                  for item in component.get("licenses", []):
+                      if "expression" in item:
+                          declarations.append({"expression": public_label(item["expression"])})
+                      elif "license" in item:
+                          declarations.append({key: public_label(item["license"][key])
+                                               for key in ("id", "name") if item["license"].get(key)})
+                  packages.append({"name": public_label(component["name"]),
+                                   "version": public_label(component["version"]),
+                                   "purl": public_label(purl, 2048), "licenses": declarations})
+              require(packages, "Missing SBOM package identities")
+              return packages
+
+
+          def download_oci_blob(read, kind, descriptor, directory, limit):
+              digest, size = descriptor["digest"], descriptor["size"]
+              require(re.fullmatch(r"sha256:[0-9a-f]{64}", digest) and 0 < size <= limit,
+                      "Invalid pinned OCI descriptor")
+              data = read(kind, digest, size)
+              require(len(data) == size, "Pinned OCI descriptor size differs")
+              verify_payload(data, size, digest, "Pinned OCI blob")
+              (directory / digest.removeprefix("sha256:")).write_bytes(data)
+              return data
+
+
+          def prepare_parent_layout(layout, pin):
+              require(pin["repository"] == "library/alpine", "Unexpected Alpine runtime repository")
+              read = registry("registry.docker.io", pin["repository"])
+              index = read("manifests", pin["index"])
+              verify_payload(index, 256 * 1024, pin["index"], "Parent OCI index")
+              descriptor = platform_manifest(json.loads(index))
+              require(descriptor["digest"] == pin["manifest"], "Parent amd64 manifest differs from pin")
+              blobs = layout / "blobs" / "sha256"
+              blobs.mkdir(parents=True)
+              manifest = json.loads(download_oci_blob(read, "manifests", descriptor, blobs, 256 * 1024))
+              config = manifest["config"]
+              require(config["digest"] == pin["config"], "Parent OCI configuration differs from pin")
+              parent_config = json.loads(download_oci_blob(read, "blobs", config, blobs, 256 * 1024))
+              layers = manifest["layers"]
+              require(0 < len(layers) <= 32 and sum(layer["size"] for layer in layers) <= 128 * 1024 * 1024,
+                      "Parent OCI layers exceed download bounds")
+              for layer in layers:
+                  download_oci_blob(read, "blobs", layer, blobs, 64 * 1024 * 1024)
+              (layout / "oci-layout").write_text('{"imageLayoutVersion":"1.0.0"}')
+              (layout / "index.json").write_text(json.dumps({
+                  "schemaVersion": 2, "mediaType": "application/vnd.oci.image.index.v1+json",
+                  "manifests": [descriptor],
+              }))
+              return parent_config
+
+
+          def fetch_pin(url, pin, label):
+              data = download(url, pin["bytes"])
+              require(len(data) == pin["bytes"], f"{label}: pinned size differs")
+              verify_payload(data, pin["bytes"], pin["sha256"], label)
+              return data
+
+
+          def identify_image(layout):
+              index = (layout / "index.json").read_bytes()
+              descriptor = platform_manifest(json.loads(index))
+              image = json.loads(layout_blob(layout, descriptor, 256 * 1024))
+              config = json.loads(layout_blob(layout, image["config"], 256 * 1024))
+              require(len(image["layers"]) == len(config["rootfs"]["diff_ids"]), "OCI layer count differs")
+              return {"index": "sha256:" + sha256(index), "manifest": descriptor["digest"],
+                      "config": image["config"]["digest"]}, config, image["layers"][-1]
+
+
+          def classify_docker_failure(stderr):
+              text = stderr.lower()
+              markers = {
+                  "disk-space": (b"no space left on device",),
+                  "mount": (b"invalid mount config", b"mount source path does not exist", b"error mounting"),
+                  "permission": (b"permission denied", b"operation not permitted", b"read-only file system"),
+                  "cpu-limit": (b"range of cpus is from", b"cpu cfs quota"),
+                  "oci-runtime": (b"oci runtime", b"failed to create shim task", b"exec format error"),
+              }
+              return next((category for category, patterns in markers.items()
+                           if any(pattern in text for pattern in patterns)), "unclassified")
+
+
+          def runtime_command(*args, allow_failure=False, stage=None):
+              result = subprocess.run(["docker", *args], capture_output=True, timeout=150)
+              if not allow_failure and result.returncode:
+                  category = classify_docker_failure(result.stderr)
+                  raise QualificationError(f"Docker {stage or args[0]} failed (exit {result.returncode}, {category})")
+              return result
+
+
+          def collect_counts(report, scanner, status, image):
+              require(report["SchemaVersion"] == 2 and report["ArtifactType"] == "container_image",
+                      f"Invalid {scanner} report")
+              require(report["Metadata"]["ImageID"] == image, f"{scanner} identified a different image")
+              rows = report["Results"]
+              require(isinstance(rows, list) and rows, f"Missing {scanner} image targets")
+              if scanner == "vuln":
+                  require(any(row["Class"] == "os-pkgs" and row["Type"] == "alpine" for row in rows),
+                          "Trivy did not inventory Alpine")
+              findings = [item for row in rows for item in row.get(FINDING_FIELDS[scanner], [])]
+              require(bool(findings) == (status == 42), f"{scanner} result disagrees with its exit code")
+              counts = Counter(item["Severity"] for item in findings)
+              require(counts.keys() <= set(LEVELS), "Unexpected scanner severity")
+              return findings, dict.fromkeys(LEVELS, 0) | counts
+
+
+          def scan_target(work, commands, target):
+              name, layout, image = target
+              log = work / f"{name}-scan.log"
+              raw_sbom = work / f"{name}.cdx.json"
+              run(commands["syft"] + [f"oci-dir:{layout}", "--platform", "linux/amd64", "-o", f"cyclonedx-json={raw_sbom}"],
+                  f"{name} Syft SBOM", log)
+              sbom_bytes = raw_sbom.read_bytes()
+              packages = sbom_projection(json.loads(sbom_bytes))
+              result = {"sbomSha256": sha256(sbom_bytes), "sbomPackages": packages}
+              for scanner in FINDING_FIELDS:
+                  raw = work / f"{name}-{scanner}.json"
+                  options = ["--scanners", scanner, "--severity", ",".join(LEVELS), "--exit-code", "42",
+                             "--skip-db-update", "--skip-java-db-update", "--offline-scan", "--skip-check-update",
+                             "--skip-version-check", "--disable-telemetry", "--ignorefile", "/dev/null",
+                             "--format", "json", "--output", str(raw)]
+                  if scanner == "vuln":
+                      options += ["--list-all-pkgs", "--ignore-unfixed=false"]
+                  if scanner == "license":
+                      options += ["--license-full"]
+                  status = run(commands["trivy"] + options + ["--input", str(layout)], f"{name} {scanner} scan", log, (0, 42))
+                  content = raw.read_bytes()
+                  findings, counts = collect_counts(json.loads(content), scanner, status, image)
+                  entry = {"exitCode": status, "counts": counts, "reportSha256": sha256(content)}
+                  if scanner == "vuln":
+                      entry["advisories"] = sorted({finding["VulnerabilityID"] for finding in findings
+                                                   if re.fullmatch(r"CVE-\d{4}-\d{4,}", finding["VulnerabilityID"])})
+                  if scanner == "license":
+                      entry["licenses"] = [{"package": public_label(f["PkgName"]) if f.get("PkgName") else None,
+                                            "name": public_label(f["Name"]), "severity": f["Severity"]} for f in findings]
+                  result[scanner] = entry
+              return result
+
+
+          LEVELS = ("UNKNOWN", "LOW", "MEDIUM", "HIGH", "CRITICAL")
+          FINDING_FIELDS = {"vuln": "Vulnerabilities", "secret": "Secrets", "license": "Licenses"}
+          MAVEN = "/work/tools/apache-maven-3.9.16/bin/mvn"
+          REACTOR = "-pl quarkus/deployment,quarkus/dist -am"
+          CENTRAL = """<settings><mirrors><mirror>
+          <id>pinned-central</id><mirrorOf>*</mirrorOf><url>https://repo.maven.apache.org/maven2/</url>
+          </mirror></mirrors></settings>"""
+          GUAVA_MANAGEMENT = b"""            <dependency>
+                          <groupId>com.google.guava</groupId>
+                          <artifactId>guava</artifactId>
+                          <version>33.7.2-jre</version>
+                      </dependency>
+          """
+
+
+          def digest_inventory(directory, exclude=(), prefix=""):
+              entries = []
+              for path in sorted(directory.rglob("*"), key=lambda item: item.relative_to(directory).as_posix()):
+                  if not path.is_file() or any(fnmatch.fnmatchcase(path.name, pattern) for pattern in exclude):
+                      continue
+                  require(not path.is_symlink(), "Unexpected inventory symlink")
+                  name = prefix + path.relative_to(directory).as_posix()
+                  entries.append(f"{sha256(path.read_bytes())}  {name}\n")
+              return sha256("".join(entries).encode()), len(entries)
+
+
+          def verify_inventory(name, directory, pin, exclude=(), prefix=""):
+              digest, count = digest_inventory(directory, exclude, prefix)
+              require((digest, count) == (pin["inventorySha256"], pin["inventoryFiles"]),
+                      f"{name} inventory mismatch: sha256 {digest}, files {count}")
+              return {"sha256": digest, "files": count}
+
+
+          def unpack(pin, destination, label):
+              data = fetch_pin(pin["url"], pin, label)
+              destination.mkdir()
+              with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
+                  roots = set()
+                  for member in archive.getmembers():
+                      parts = PurePosixPath(member.name).parts
+                      require(parts and not member.name.startswith("/") and ".." not in parts, "Invalid archive path")
+                      roots.add(parts[0])
+                  require(len(roots) == 1, "Archive must have a single root directory")
+                  archive.extractall(destination, filter="data")
+              return destination / roots.pop()
+
+
+          def stage_builder(work, pins):
+              source = unpack(pins["keycloak"]["archive"], work / "upstream", "Keycloak source")
+              tools = work / "tools"
+              tools.mkdir()
+              jdk = unpack(pins["jdk"], tools / "temurin", "glibc Temurin JDK")
+              jdk.rename(tools / "jdk")
+              pnpm = unpack(pins["pnpm"], tools / "pnpm-archive", "pnpm")
+              pnpm.rename(tools / "pnpm")
+              data = fetch_pin(pins["maven"]["url"], pins["maven"], "Maven")
+              with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                  archive.extractall(tools)
+              (tools / "apache-maven-3.9.16/bin/mvn").chmod(0o755)
+              kiota = pins["kiota"]
+              archive_bytes = fetch_pin(kiota["url"], kiota, "Kiota")
+              with zipfile.ZipFile(io.BytesIO(archive_bytes)) as archive:
+                  binary = tools / "kiota"
+                  binary.write_bytes(archive.read("kiota"))
+              binary.chmod(0o755)
+              for name, pin in kiota["compilerLibraries"].items():
+                  require(name in {"icu", "ssl"}, "Unexpected Kiota library")
+                  package = tools / f"{name}.deb"
+                  package.write_bytes(fetch_pin(pin["url"], pin, f"Debian {name}"))
+                  run(["dpkg-deb", "-x", str(package), str(tools / name)],
+                      f"Extract verified {name} compiler library", work / f"{name}.log")
+                  package.unlink()
+              (work / "central.xml").write_text(CENTRAL)
+              pom = source / "pom.xml"
+              raw = pom.read_bytes()
+              require(sha256(raw) == pins["keycloak"]["originalPomSha256"], "Upstream POM differs")
+              marker = b"<dependencyManagement>\n\n        <dependencies>\n"
+              require(raw.count(marker) == 1, "Expected one reactor dependency management section")
+              raw = raw.replace(marker, marker + GUAVA_MANAGEMENT, 1)
+              require(sha256(raw) == pins["keycloak"]["patchedPomSha256"], "Patched POM differs")
+              pom.write_bytes(raw)
+              require(sha256((source / "js/pnpm-lock.yaml").read_bytes()) == pins["pnpm"]["lockSha256"],
+                      "Keycloak pnpm lock differs")
+              return source
+
+
+          def builder_run(work, pins, source, command, label, online=False):
+              source_path = "/work/" + source.relative_to(work).as_posix()
+              name = f"s01-keycloak-{label}-{secrets.token_hex(5)}"
+              cmd = ["docker", "run", "--rm", "--name", name, "--pull", "never",
+                     "--read-only", "--cpus", "2", "--cap-drop", "ALL",
+                     "--security-opt", "no-new-privileges", "--tmpfs", "/tmp:exec,size=512m",
+                     "--user", f"{os.getuid()}:{os.getgid()}", "-v", f"{work}:/work", "-w", source_path,
+                     "-e", "HOME=/work", "-e", "JAVA_HOME=/work/tools/jdk", "-e", "CI=true",
+                     "-e", "MAVEN_OPTS=-Xmx1600m -XX:ActiveProcessorCount=2", "-e", "TZ=UTC",
+                     "-e", f"SOURCE_DATE_EPOCH={pins['sourceDateEpoch']}"]
+              if not online:
+                  cmd += ["--network", "none", "-e", "PNPM_CONFIG_OFFLINE=true"]
+              try:
+                  run(cmd + [pins["builder"]["image"], "sh", "-ec", command], label, work / f"{label}.log")
+              finally:
+                  runtime_command("rm", "--force", name, allow_failure=True)
+
+
+          def acquire(work, pins, source):
+              run(["docker", "pull", "--platform", "linux/amd64", pins["builder"]["image"]],
+                  "Pull pinned compiler", work / "compiler.log")
+              image = runtime_command("image", "inspect", "--format", "{{.Id}}", pins["builder"]["image"]).stdout.decode().strip()
+              require(image == pins["builder"]["config"], "Compiler image configuration differs")
+              maven = f"{MAVEN} -B -C -ntp -s /work/central.xml -Dmaven.repo.local=/work/maven"
+              builder_run(work, pins, source, f"""
+                  printf '%s  %s\n' {pins['builder']['nodeSha256']} /usr/local/bin/node | sha256sum -c -
+                  {maven} -N -f quarkus/runtime/pom.xml org.apache.maven.plugins:maven-help-plugin:3.5.1:effective-pom
+                  {maven} -DexcludeReactor=true {REACTOR} org.apache.maven.plugins:maven-dependency-plugin:3.1.2:go-offline
+                  cd js
+                  node /work/tools/pnpm/bin/pnpm.cjs fetch --frozen-lockfile --ignore-scripts --store-dir=/work/store
+              """, "acquisition", online=True)
+              shutil.rmtree(source / "js/node_modules")
+              builder_run(work, pins, source, f"""
+                  {maven} -o -N -f quarkus/runtime/pom.xml org.apache.maven.plugins:maven-help-plugin:3.5.1:effective-pom
+                  {maven} -o -DexcludeReactor=true {REACTOR} org.apache.maven.plugins:maven-dependency-plugin:3.1.2:go-offline
+                  cd js
+                  node /work/tools/pnpm/bin/pnpm.cjs fetch --offline --frozen-lockfile --ignore-scripts --store-dir=/work/store
+              """, "resolver-replay")
+              ignored = ("_remote.repositories", "maven-metadata-*.xml*", "resolver-status.properties", "*.lastUpdated", "*.part*")
+              guava = pins["keycloak"]["guava"]
+              jar = work / f"maven/com/google/guava/guava/{guava['version']}/guava-{guava['version']}.jar"
+              require(sha256(jar.read_bytes()) == guava["sha256"], "Acquired Guava differs")
+              inventories = {
+                  "maven": verify_inventory("Maven", work / "maven", pins["maven"], ignored),
+                  "pnpm": verify_inventory("pnpm", work / "store/v11/files", pins["pnpm"], prefix="v11/files/"),
+              }
+              # Resolve lifecycle-only dependencies omitted by the generic Maven resolver.
+              lifecycle = pins["maven"]["lifecycle"]
+              coordinates = lifecycle["coordinates"]
+              require(all(re.fullmatch(r"[A-Za-z0-9_.-]+:[A-Za-z0-9_.-]+:[A-Za-z0-9_.-]+", item)
+                          for item in coordinates), "Invalid compiler processor coordinates")
+              properties = lifecycle["platformProperties"]
+              require(re.fullmatch(r"[A-Za-z0-9_.-]+:[A-Za-z0-9_.-]+:[A-Za-z0-9_.-]+:properties", properties),
+                      "Invalid Quarkus platform properties coordinates")
+              builder_run(work, pins, source, f"""
+                  for coordinate in {" ".join(coordinates)}; do
+                      {maven} -N org.apache.maven.plugins:maven-dependency-plugin:3.1.2:get -Dartifact="$coordinate"
+                  done
+                  {maven} -N org.apache.maven.plugins:maven-dependency-plugin:3.1.2:get \
+                      -Dartifact={properties} -Dtransitive=false
+              """, "lifecycle-acquisition", online=True)
+              inventories["mavenLifecycle"] = verify_inventory(
+                  "Maven lifecycle", work / "maven", lifecycle, ignored,
+              )
+              release = pins["keycloak"]["version"]
+              deployment = "keycloak-quarkus-server-deployment"
+              stale = work / f"maven/org/keycloak/{deployment}/{release}/{deployment}-{release}.jar"
+              require(not stale.exists(), "Prebuilt Keycloak deployment JAR in resolver inputs")
+              return inventories
+
+
+          def compile_distribution(work, pins, pristine, context, label):
+              attempt = work / label
+              attempt.mkdir()
+              source = attempt / "source"
+              shutil.copytree(pristine, source, symlinks=True, ignore=shutil.ignore_patterns("node_modules"))
+              shutil.copytree(work / "maven", attempt / "maven", symlinks=True)
+              shutil.copytree(work / "store", attempt / "store", symlinks=True)
+              shutil.copytree(work / "tools", attempt / "tools", symlinks=True)
+              shutil.copyfile(work / "central.xml", attempt / "central.xml")
+              source_time = datetime.fromtimestamp(pins["sourceDateEpoch"], timezone.utc)
+              timestamp = source_time.isoformat().replace("+00:00", "Z")
+              build_time = source_time.strftime("%Y-%m-%d %H:%M")
+              builder_run(attempt, pins, source, f"""
+                  mkdir -p js/node/node_modules/pnpm
+                  cp /usr/local/bin/node js/node/node
+                  cp -a /work/tools/pnpm/. js/node/node_modules/pnpm/
+                  chmod 0755 js/node/node_modules/pnpm/bin/pnpm.cjs
+                  ln -s node_modules/pnpm/bin/pnpm.cjs js/node/pnpm
+                  export PATH="/work/source/js/node:$PATH"
+                  export PNPM_CONFIG_STORE_DIR=/work/store
+                  export KIOTA_BINARY=/work/tools/kiota
+                  export LD_LIBRARY_PATH=/work/tools/icu/usr/lib/x86_64-linux-gnu:/work/tools/ssl/usr/lib/x86_64-linux-gnu
+                  export KIOTA_CLI_TELEMETRY_OPTOUT=1
+                  "$KIOTA_BINARY" --version | grep -F '{pins["kiota"]["version"]}+'
+                  {MAVEN} -B -C -o -s /work/central.xml -Dmaven.repo.local=/work/maven \
+                    -Dmaven.build.cache.enabled=false -Dskip.installnodepnpm=true \
+                    -Dproject.build.outputTimestamp={timestamp} "-Dproject.build-time={build_time}" \
+                    {REACTOR} -DskipTests clean install
+              """, f"{label}-lifecycle")
+              artefact, = (source / "quarkus/dist/target").glob(f"keycloak-{pins['keycloak']['version']}.tar.gz")
+              with tarfile.open(artefact, "r:gz") as archive:
+                  archive.extractall(context, filter="data")
+              dist = context / f"keycloak-{pins['keycloak']['version']}"
+              dist.rename(context / "distribution")
+              return inspect_distribution(context / "distribution", pins)
+
+
+          def inspect_distribution(distribution, pins):
+              guava = pins["keycloak"]["guava"]
+              jar, = distribution.glob("lib/lib/main/com.google.guava.guava-*.jar")
+              require(jar.name == f"com.google.guava.guava-{guava['version']}.jar", "Unexpected Guava JAR path")
+              require(sha256(jar.read_bytes()) == guava["sha256"], "Distributed Guava differs")
+              metadata = {}
+              for name in ("quarkus-application.dat", "appmodel.dat", "deployment-class-path.dat"):
+                  path, = distribution.rglob(name)
+                  data = path.read_bytes()
+                  require(b"33.6.0-jre" not in data and b"33.7.2-jre" in data, f"Stale Guava in {name}")
+                  metadata[name] = sha256(data)
+              require(not any(distribution.rglob("*guava*33.6.0*")), "Old Guava in distribution")
+              return {"guavaSha256": guava["sha256"], "metadata": metadata}
+
+
+          def stage_image(context, recipe, pins):
+              context.mkdir()
+              shutil.copyfile(recipe, context / "Dockerfile")
+              (context / "apk").mkdir()
+              for package in pins["apk"]:
+                  name = package["name"]
+                  require(re.fullmatch(r"[a-zA-Z0-9_.+-]+", name), "Unexpected package name")
+                  (context / f"apk/{name}.apk").write_bytes(fetch_pin(package["url"], package, name))
+              jre = unpack(pins["jre"], context / "jre-archive", "musl Temurin JRE")
+              require(sha256((jre / "lib/security/cacerts").read_bytes()) == pins["jre"]["cacertsSha256"],
+                      "JRE trust bundle differs")
+              jre.rename(context / "jre")
+              (context / "jre-archive").rmdir()
+
+
+          def build_image(work, context, pins, parent_ref, label, tag):
+              builder = f"s01-keycloak-{secrets.token_hex(6)}"
+              log = work / f"{label}-image.log"
+              layout = work / f"{label}-oci"
+              archive = work / f"{label}-image.tar"
+              docker = ["docker", "buildx"]
+              run(docker + ["create", "--name", builder, "--driver", "docker-container",
+                            "--driver-opt", f"image={pins['buildkit']}"], "Create pinned builder", log)
+              try:
+                  command = docker + [
+                      "build", "--builder", builder, "--platform", pins["platform"], "--no-cache",
+                      "--network", "none", "--provenance=false", "--sbom=false",
+                      "--build-arg", f"RUNTIME_IMAGE={parent_ref}",
+                      "--build-arg", f"SOURCE_DATE_EPOCH={pins['sourceDateEpoch']}",
+                      "--output", f"type=oci,tar=false,rewrite-timestamp=true,dest={layout}",
+                      "--output", f"type=docker,name={tag},rewrite-timestamp=true,dest={archive}",
+                  ]
+                  run(command + [str(context)], f"Build OCI ({label})", log)
+              finally:
+                  run(docker + ["rm", builder], "Remove pinned builder", log)
+              return layout, archive
+
+
+          def verify_layers(layout, identity, config, parent):
+              require((config["os"], config["architecture"]) == ("linux", "amd64"), "Invalid OCI platform")
+              runtime = config["config"]
+              require(runtime["User"] == "1000:0" and runtime["Entrypoint"] == ["/opt/keycloak/bin/kc.sh"],
+                      "OCI user or entrypoint differs")
+              require(set(runtime["ExposedPorts"]) == {"8080/tcp", "8443/tcp", "9000/tcp"}, "OCI ports differ")
+              parent_layers = parent["rootfs"]["diff_ids"]
+              require(config["rootfs"]["diff_ids"][:len(parent_layers)] == parent_layers, "OCI parent differs")
+              descriptor = platform_manifest(json.loads((layout / "index.json").read_bytes()))
+              manifest = json.loads(layout_blob(layout, descriptor, 256 * 1024))
+              require(descriptor["digest"] == identity["manifest"], "Changed OCI index")
+              for layer in manifest["layers"]:
+                  blob = layout / "blobs/sha256" / layer["digest"].split(":")[1]
+                  require(blob.stat().st_size == layer["size"], "OCI layer size differs")
+                  with blob.open("rb") as stream:
+                      require("sha256:" + hashlib.file_digest(stream, "sha256").hexdigest() == layer["digest"],
+                              "OCI layer digest differs")
+                  with tarfile.open(blob, "r|*") as archive:
+                      for member in archive:
+                          require("guava-33.6.0-jre" not in member.name, "Old Guava in an OCI layer")
+
+
+          RECORDER_PROBE = """
+          package org.keycloak.quarkus.runtime;
+
+          import io.quarkus.runtime.RuntimeValue;
+          import io.quarkus.runtime.StartupContext;
+          import io.quarkus.runtime.StartupTask;
+          import java.util.*;
+          import java.lang.reflect.Modifier;
+          import org.keycloak.provider.Spi;
+          import org.keycloak.representations.userprofile.config.UPConfig;
+          import org.keycloak.util.JsonSerialization;
+
+          public class KeycloakRecorder {
+              private static final Map<String, Object> captured = new TreeMap<>();
+
+              static String key(Object value) {
+                  if (value instanceof Spi spi) {
+                      return spi.getClass().getName() + "|" + spi.getName() + "|" + spi.getProviderClass().getName();
+                  }
+                  if (value instanceof Class<?> type) return type.getName();
+                  if (value instanceof String text) return text;
+                  throw new IllegalStateException("Unknown recorder map key");
+              }
+
+              static Object project(Object value) {
+                  if (value == null || value instanceof String || value instanceof Number || value instanceof Boolean) return value;
+                  if (value instanceof Class<?> type) return type.getName();
+                  if (value instanceof Enum<?> member) return member.getDeclaringClass().getName() + "|" + member.name();
+                  if (value instanceof Set<?> set) {
+                      var keys = set.stream().map(KeycloakRecorder::key);
+                      return set instanceof LinkedHashSet<?> ? keys.toList() : keys.sorted().toList();
+                  }
+                  if (value instanceof Map<?, ?> map) {
+                      Map<String, Object> entries = new TreeMap<>();
+                      for (var entry : map.entrySet()) {
+                          String name = key(entry.getKey());
+                          if (entries.containsKey(name)) throw new IllegalStateException("Duplicate recorder key");
+                          entries.put(name, project(entry.getValue()));
+                      }
+                      if (map instanceof LinkedHashMap<?, ?>) {
+                          return map.keySet().stream().map(KeycloakRecorder::key)
+                                  .map(name -> Arrays.asList(name, entries.get(name))).toList();
+                      }
+                      return entries;
+                  }
+                  if (value instanceof List<?> list) {
+                      return list.stream().map(KeycloakRecorder::project).toList();
+                  }
+                  if (value.getClass().isArray()) {
+                      List<Object> list = new ArrayList<>();
+                      for (int i = 0; i < java.lang.reflect.Array.getLength(value); i++) {
+                          list.add(project(java.lang.reflect.Array.get(value, i)));
+                      }
+                      return list;
+                  }
+                  if (!value.getClass().getName().startsWith("org.keycloak.")) {
+                      throw new IllegalStateException("Unknown recorder object");
+                  }
+                  Map<String, Object> fields = new TreeMap<>();
+                  fields.put("class", value.getClass().getName());
+                  for (Class<?> type = value.getClass(); type != Object.class; type = type.getSuperclass()) {
+                      for (var field : type.getDeclaredFields()) {
+                          if (Modifier.isStatic(field.getModifiers())) continue;
+                          try {
+                              field.setAccessible(true);
+                              fields.put(type.getName() + "|" + field.getName(), project(field.get(value)));
+                          } catch (ReflectiveOperationException error) {
+                              throw new IllegalStateException("Recorder object field unreadable", error);
+                          }
+                      }
+                  }
+                  return fields;
+              }
+
+              public void setDefaultUserProfileConfiguration(UPConfig config) {
+                  captured.put("userProfile", project(config));
+              }
+
+              public void setHibernateUnsupportedProperties(Set<String> properties) {
+                  captured.put("hibernate", properties.stream().sorted().toList());
+              }
+
+              public RuntimeValue<?> createSessionFactory(Map<?, ?> factories, Map<?, ?> defaults, Map<?, ?> configured, List<?> themes) {
+                  captured.put("factories", project(factories));
+                  captured.put("defaults", project(defaults));
+                  captured.put("configured", project(configured));
+                  captured.put("themes", project(themes));
+                  return new RuntimeValue<>(new Object());
+              }
+
+              public static void main(String[] names) throws Exception {
+                  for (String name : names) {
+                      var task = (StartupTask) Class.forName(name).getConstructor().newInstance();
+                      task.deploy(new StartupContext());
+                  }
+                  if (captured.size() != 6) throw new IllegalStateException("Incomplete recorder data");
+                  System.out.println(JsonSerialization.writeValueAsString(captured));
+              }
+          }
+          """
+
+
+          RECORDER_CLASSES = (
+              "io.quarkus.runner.recorded.KeycloakProcessor$configureKeycloakSessionFactory1939554146",
+              "io.quarkus.runner.recorded.KeycloakProcessor$prepareKeycloakLogFilter2020436198",
+          )
+          GENERATED_JAR = "opt/keycloak/lib/quarkus/generated-bytecode.jar"
+          RECORDER_MEMBERS = tuple(name.replace(".", "/") + ".class" for name in RECORDER_CLASSES)
+
+
+          def layer_ledger(layout, layer):
+              path = layout / "blobs/sha256" / layer["digest"].removeprefix("sha256:")
+              ledger = {}
+              with tarfile.open(path, "r|*") as archive:
+                  for entry in archive:
+                      require(entry.name not in ledger, "Duplicate OCI layer path")
+                      attrs = (entry.type, entry.mode, entry.uid, entry.gid, entry.uname, entry.gname,
+                               entry.mtime, entry.linkname, entry.devmajor, entry.devminor, entry.pax_headers)
+                      content = None
+                      if entry.isfile():
+                          with archive.extractfile(entry) as data:
+                              content = hashlib.file_digest(data, "sha256").hexdigest()
+                      ledger[entry.name] = attrs, content
+              return ledger
+
+
+          def compare_oci(first, second, tags, jar_digests):
+              layer_names = []
+              artifacts = []
+              for layout, tag in zip((first, second), tags, strict=True):
+                  index = json.loads((layout / "index.json").read_bytes())
+                  desc = platform_manifest(index)
+                  manifest = json.loads(layout_blob(layout, desc, 256 * 1024))
+                  config = json.loads(layout_blob(layout, manifest["config"], 256 * 1024))
+                  rootfs = config.pop("rootfs")
+                  require(rootfs.keys() == {"type", "diff_ids"} and rootfs["type"] == "layers",
+                          "Unexpected OCI rootfs metadata")
+                  require(index["manifests"] == [desc], "Unexpected OCI index descriptor")
+                  layer_descriptors = manifest.pop("layers")
+                  manifest["config"] = {k: v for k, v in manifest["config"].items() if k not in {"digest", "size"}}
+                  annotations = desc["annotations"]
+                  require(annotations.pop("io.containerd.image.name") == "docker.io/library/" + tag
+                          and annotations.pop("org.opencontainers.image.ref.name") == tag.split(":", 1)[1],
+                          "Unexpected OCI export annotation")
+                  index["manifests"] = [{k: v for k, v in desc.items() if k not in {"digest", "size"}}]
+                  artifacts.append((config, manifest, index, layer_descriptors, rootfs["diff_ids"]))
+              a, b = artifacts
+              require(a[:3] == b[:3], "Unexpected OCI configuration or manifest differences")
+              for i, (left, right, left_id, right_id) in enumerate(zip(a[3], b[3], a[4], b[4], strict=True)):
+                  if left == right:
+                      require(left_id == right_id, "Identical layers have different diff IDs")
+                      continue
+                  comparable = [{k: v for k, v in layer.items() if k not in {"digest", "size"}}
+                                for layer in (left, right)]
+                  require(comparable[0] == comparable[1]
+                          and comparable[0]["mediaType"] == "application/vnd.oci.image.layer.v1.tar+gzip",
+                          "Unexpected divergent OCI layer descriptor")
+                  first_entries, second_entries = layer_ledger(first, left), layer_ledger(second, right)
+                  require(list(first_entries) == list(second_entries), "OCI layer paths or order differ")
+                  changed = {name for name in first_entries if first_entries[name] != second_entries[name]}
+                  require(changed == {GENERATED_JAR}, "Unexpected unpacked OCI content difference")
+                  require(first_entries[GENERATED_JAR][0] == second_entries[GENERATED_JAR][0],
+                          "Generated JAR file metadata differs")
+                  require(tuple(entry[GENERATED_JAR][1] for entry in (first_entries, second_entries)) == jar_digests,
+                          "Divergent OCI recorder JAR differs from the tested distribution")
+                  layer_names.append(i)
+              return layer_names
+
+
+          def compare_generated(first, second):
+              with zipfile.ZipFile(first) as a, zipfile.ZipFile(second) as b:
+                  before, after = a.infolist(), b.infolist()
+                  names = [member.filename for member in before]
+                  require(len(set(names)) == len(names), "Duplicate generated JAR entry")
+                  require(names == [member.filename for member in after], "Generated JAR entry order differs")
+                  require(a.comment == b.comment, "Generated JAR archive comment differs")
+                  require(set(RECORDER_MEMBERS) <= set(names), "Expected generated recorder missing")
+                  changed = []
+                  for left, right in zip(before, after, strict=True):
+                      attributes = ("date_time", "compress_type", "comment", "extra", "create_system",
+                                    "create_version", "extract_version", "flag_bits", "internal_attr", "external_attr")
+                      require(all(getattr(left, attr) == getattr(right, attr) for attr in attributes),
+                              "Generated JAR entry metadata differs")
+                      if a.read(left) != b.read(right):
+                          require(left.filename in RECORDER_MEMBERS, "Unexpected generated JAR entry change")
+                          changed.append(left.filename)
+                  return changed
+
+
+          def inspect_recorders(work, source, pins, contexts):
+              capture = work / "recorder-inspection"
+              capture.mkdir()
+              code = capture / "KeycloakRecorder.java"
+              code.write_text(RECORDER_PROBE)
+              class_args = " ".join("'" + name + "'" for name in RECORDER_CLASSES)
+              values, disassembly = [], []
+              for context in contexts:
+                  label = context.name
+                  java_home = '"$JAVA_HOME/bin"'
+                  path = f"/work/{label}/distribution/lib"
+                  jar = path + "/quarkus/generated-bytecode.jar"
+                  classpath = f"{path}/lib/main/*:{path}/lib/boot/*:{jar}"
+                  output = f"/work/recorder-inspection/{label}"
+                  builder_run(work, pins, source, f"""
+                      mkdir -p {output}
+                      {java_home}/javac -proc:none -cp '{classpath}' -d {output} /work/recorder-inspection/KeycloakRecorder.java
+                      {java_home}/javap -c -p -classpath '{jar}' {class_args} >{output}/javap.txt
+                      {java_home}/java -Djava.util.logging.manager=org.jboss.logmanager.LogManager \
+                          -cp '{output}:{classpath}' org.keycloak.quarkus.runtime.KeycloakRecorder {class_args} >{output}/data.json
+                  """, f"recorders-{label}")
+                  receipt = capture / label
+                  values.append((receipt / "data.json").read_bytes())
+                  disassembly.append(sha256((receipt / "javap.txt").read_bytes()))
+              require(json.loads(values[0]) == json.loads(values[1]), "Paired or ordered recorder values differ")
+              return {"pairedDataSha256": sha256(values[0]), "disassemblySha256": disassembly,
+                      "disassemblyDiffers": disassembly[0] != disassembly[1]}
+
+
+          def verify_build_time(distribution, pins):
+              version = pins["keycloak"]["version"]
+              jar = distribution / f"lib/lib/main/org.keycloak.keycloak-common-{version}.jar"
+              expected = datetime.fromtimestamp(pins["sourceDateEpoch"], timezone.utc).strftime("%Y-%m-%d %H:%M")
+              with zipfile.ZipFile(jar) as archive:
+                  version_properties = archive.read("keycloak-version.properties").decode().splitlines()
+              require([line for line in version_properties if line.startswith("build-time=")] == [f"build-time={expected}"],
+                      "Keycloak build-time resource differs from source epoch")
+              return expected
+
+
+          TLS_PROBE = """
+          import javax.net.ssl.*;
+          import java.net.URI;
+          import java.nio.file.Files;
+          import java.nio.file.Path;
+          import java.security.KeyStore;
+          import java.security.cert.CertificateFactory;
+
+          class Probe {
+              public static void main(String[] args) throws Exception {
+                  var trust = KeyStore.getInstance(KeyStore.getDefaultType());
+                  trust.load(null, null);
+                  try (var cert = Files.newInputStream(Path.of("/fixture/tls.crt"))) {
+                      trust.setCertificateEntry("fixture", CertificateFactory.getInstance("X.509").generateCertificate(cert));
+                  }
+                  var factory = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+                  factory.init(trust);
+                  var context = SSLContext.getInstance("TLS");
+                  context.init(null, factory.getTrustManagers(), null);
+                  var url = URI.create("https://localhost:8443/realms/s01-fixture/.well-known/openid-configuration").toURL();
+                  var connection = (HttpsURLConnection) url.openConnection();
+                  connection.setSSLSocketFactory(context.getSocketFactory());
+                  connection.setReadTimeout(5000);
+                  connection.setConnectTimeout(5000);
+                  try (var response = connection.getInputStream()) {
+                      var body = new String(response.readNBytes(16384), java.nio.charset.StandardCharsets.UTF_8);
+                      if (!body.contains("https://localhost:8443/realms/s01-fixture")) {
+                          throw new IllegalStateException("Fixture issuer missing");
+                      }
+                  }
+              }
+          }
+          """
+
+
+          def make_fixture(work, source, pins):
+              fixture = work / "fixture"
+              fixture.mkdir()
+              fixture.chmod(0o755)
+              provider = pins["provider"]
+              data = download(provider["url"], 16 * 1024 * 1024)
+              verify_payload(data, 16 * 1024 * 1024, provider["sha256"], "privacyIDEA provider")
+              (fixture / "provider.jar").write_bytes(data)
+              (fixture / "realm.json").write_text(json.dumps({"realm": "s01-fixture", "enabled": True}))
+              (fixture / "Probe.java").write_text(TLS_PROBE)
+              run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-sha256",
+                   "-days", "1", "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost",
+                   "-keyout", str(fixture / "tls.key"), "-out", str(fixture / "tls.crt")],
+                  "Generate synthetic TLS fixture", work / "tls-keygen.log")
+              builder_run(work, pins, source, "/work/tools/jdk/bin/javac --release 21 /work/fixture/Probe.java",
+                          "compile-probe")
+              for filename in ("provider.jar", "realm.json", "tls.key", "tls.crt", "Probe.class"):
+                  (fixture / filename).chmod(0o644)
+              return fixture
+
+
+          def native_smoke(archive, tag, identity, config, fixture, pins):
+              runtime_command("image", "load", "--input", str(archive))
+              try:
+                  image_identity(identity, config["rootfs"]["diff_ids"], tag)
+                  runtime_command("run", "--rm", "--pull", "never", "--network", "none",
+                                  "--user", "12345:0", "--entrypoint", "/bin/bash", tag, "-ec",
+                                  'test "$(id -u)" -eq 12345 || exit 31; '
+                                  'test "$(id -g)" -eq 0 || exit 32; '
+                                  'test -w /opt/keycloak/data || exit 33; '
+                                  'test -w /opt/keycloak/data/import || exit 34',
+                                  stage="smoke-uid-and-data-permissions")
+                  version = runtime_command("run", "--rm", "--pull", "never", "--network", "none", tag, "--version",
+                                            stage="smoke-keycloak-version")
+                  require(f"Keycloak {pins['keycloak']['version']}".encode() in version.stdout, "Keycloak version differs")
+                  script = """
+                    /opt/keycloak/bin/kc.sh build --health-enabled=true --db=dev-file
+                    exec /opt/keycloak/bin/kc.sh start --optimized --hostname=https://localhost:8443 \
+                      --import-realm --https-certificate-file=/fixture/tls.crt \
+                      --https-certificate-key-file=/fixture/tls.key --http-management-scheme=http
+                  """
+                  container = runtime_command(
+                      "run", "--detach", "--pull", "never", "--network", "none", "--cpus", "2",
+                      "--security-opt", "no-new-privileges",
+                      "-e", "JAVA_OPTS_APPEND=-XX:ActiveProcessorCount=2 -Xlog:class+load=info:file=/tmp/s01-guava-%p.log",
+                      "-v", f"{fixture}:/fixture:ro",
+                      "-v", f"{fixture / 'provider.jar'}:/opt/keycloak/providers/privacyidea.jar:ro",
+                      "-v", f"{fixture / 'realm.json'}:/opt/keycloak/data/import/s01-fixture-realm.json:ro",
+                      "--entrypoint", "/bin/bash", tag, "-ec", script,
+                      stage="smoke-container-start",
+                  ).stdout.decode().strip()
+                  try:
+                      ready = """exec 3<>/dev/tcp/127.0.0.1/9000
+                    printf 'GET /health/ready HTTP/1.0\r\nHost: localhost\r\n\r\n' >&3
+                    grep -q '200 OK' <&3"""
+                      end = monotonic() + 160
+                      while monotonic() < end:
+                          state = runtime_command("inspect", "--format", "{{.State.Running}}", container)
+                          require(state.stdout.strip() == b"true", "Keycloak exited before reporting readiness")
+                          if runtime_command("exec", container, "bash", "-ec", ready, allow_failure=True).returncode == 0:
+                              break
+                          sleep(2)
+                      else:
+                          raise QualificationError("Keycloak provider augmentation or readiness failed")
+                      runtime_command("exec", container, "/opt/java/bin/java", "-cp", "/fixture", "Probe")
+                      guava_jar = f"com.google.guava.guava-{pins['keycloak']['guava']['version']}.jar"
+                      runtime_command("exec", container, "bash", "-ec",
+                                      "grep -F 'class,load] com.google.common.' /tmp/s01-guava-*.log "
+                                      '| grep -Fq "$1"', "guava-class-load", guava_jar)
+                  finally:
+                      runtime_command("rm", "--force", container)
+              finally:
+                  runtime_command("image", "rm", tag)
+              return {"version": pins["keycloak"]["version"], "providerAugmentation": "PASS",
+                      "arbitraryUidGidZero": "PASS", "readiness": "PASS", "syntheticRealmStrictTls": "PASS",
+                      "loadedGuava": pins["keycloak"]["guava"]["version"]}
+
+
+          def scan_candidate(work, pins, layout, identity, proof):
+              tools = {}
+              for name in ("trivy", "syft"):
+                  tools[name] = work / name
+                  install_tool(name, pins[name], tools[name])
+              cache = work / "trivy-cache"
+              trivy = [str(tools["trivy"]), "--cache-dir", str(cache), "image"]
+              db = pins["trivy"]["databases"]
+              proof["databases"] = {
+                  "vulnerability": prepare_database(trivy, cache, work / "db.log", db["vulnerability"], "db"),
+                  "java": prepare_database(trivy, cache, work / "java-db.log", db["java"], "java-db"),
+              }
+              scan = scan_target(work, {"trivy": trivy, "syft": [str(tools["syft"])]},
+                                 ("candidate", layout, identity["config"]))
+              proof["scan"] = scan
+              require(not any(scan["vuln"]["counts"][level] for level in ("HIGH", "CRITICAL")),
+                      "Candidate has HIGH or CRITICAL vulnerabilities")
+              require(scan["secret"]["exitCode"] == 0, "Candidate has secret findings")
+              installed = {package["name"]: package["version"] for package in scan["sbomPackages"]}
+              require("sqlite-libs" not in installed, "Candidate includes SQLite libs")
+              require(installed.get("guava") == pins["keycloak"]["guava"]["version"], "SBOM Guava differs")
+              require(installed.get("libcrypto3") == installed.get("libssl3") == "3.5.9-r2",
+                      "SBOM OpenSSL differs")
+
+
+          IDENTITY_READBACK = r"""
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+          import sys
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          sys.path.insert(0, str(Path.cwd() / "scripts"))
+          from s01_native_transport import bootstrap_service_token, keycloak_opener
+
+          root = Path.cwd()
+          state = json.loads((root / ".local/environment.json").read_text())
+          assert state["root"] == str(root) and state["syntheticOnly"] is True
+          private = Path(state["private"])
+          networks = json.loads(subprocess.check_output(
+              ["docker", "inspect", "--format", "{{json .NetworkSettings.Networks}}", state["project"] + "-keycloak-1"]))
+          address = networks[state["project"] + "_private"]["IPAddress"]
+          opener = keycloak_opener(address, private / "ca/ca.crt")
+
+
+          def request(method, path, body=None, token=None, form=False, timeout=20):
+              headers = {"Authorization": "Bearer " + token} if token else {}
+              data = None
+              if body is not None:
+                  assert form
+                  data = urllib.parse.urlencode(body).encode()
+                  headers["Content-Type"] = "application/x-www-form-urlencoded"
+              req = urllib.request.Request("https://keycloak:8443" + path, data=data, headers=headers, method=method)
+              try:
+                  with opener.open(req, timeout=timeout) as response:
+                      data = response.read(1048577)
+                      assert len(data) <= 1048576
+                      return json.loads(data)
+              except urllib.error.HTTPError as error:
+                  raise RuntimeError("NATIVE_HTTP_" + str(error.code)) from None
+
+
+          token = bootstrap_service_token(request, (private / "kc/bootstrap-client-secret").read_text().strip())
+          base = "/admin/realms/dossiercle"
+
+
+          def get(path=""):
+              return request("GET", base + path, token=token)
+
+
+          def direct(flow, provider=None, alias=None):
+              entries = get("/authentication/flows/" + urllib.parse.quote(flow, safe="") + "/executions")
+              entry, = (item for item in entries if item.get("level", 0) == 0
+                        and (item.get("providerId") == provider if provider else item.get("displayName") == alias))
+              return entry
+
+
+          def config(entry):
+              return get("/authentication/config/" + urllib.parse.quote(entry["authenticationConfig"], safe=""))["config"]
+
+
+          assert get()["browserFlow"] == "s01-browser-v2"
+          providers = {value["id"] for value in get("/authentication/authenticator-providers")}
+          assert {"privacyidea-authenticator", "auth-recovery-authn-code-form", "conditional-level-of-authentication"} <= providers
+          privacyidea = direct("s01-pi-required-v2", "privacyidea-authenticator")
+          assert privacyidea["requirement"] == "REQUIRED"
+          expected_config = dict(line.split("=", 1) for line in (root / "infra/identity/provider.properties").read_text().splitlines()
+                                 if line and not line.startswith("#"))
+          empty_filters = {"piincludegroups", "piexcludegroups"}
+          assert {key for key, value in expected_config.items() if value == ""} == empty_filters
+          observed_config = config(privacyidea)
+          for key in empty_filters:
+              if observed_config.get(key) == "":
+                  observed_config.pop(key)
+              expected_config.pop(key)
+          different_keys = sorted(key for key in expected_config.keys() | observed_config.keys()
+                                  if expected_config.get(key) != observed_config.get(key)
+                                  or (key in expected_config) != (key in observed_config))
+          assert not different_keys, "PrivacyIDEA settings differ: " + ",".join(different_keys)
+          assert direct("s01-factor-selector-v2", alias="s01-pi-required-v2")["requirement"] == "ALTERNATIVE"
+          assert direct("s01-factor-selector-v2", "auth-recovery-authn-code-form")["requirement"] == "ALTERNATIVE"
+          assert direct("s01-browser-v2", "auth-username-password-form")["priority"] == 10
+          assert direct("s01-mfa-v2", alias="s01-loa2-v2")["requirement"] == "CONDITIONAL"
+          condition = direct("s01-loa2-v2", "conditional-level-of-authentication")
+          assert condition["priority"] == 10 and config(condition) == {"loa-condition-level": "2", "loa-max-age": "0"}
+          client, = get("/clients?clientId=s01-bff")
+          attributes = client["attributes"]
+          assert attributes["minimum.acr.value"] == attributes["default.acr.values"] == "2"
+          assert json.loads(attributes["acr.loa.map"]) == {"2": 2}
+          mapper, = (item for item in client["protocolMappers"] if item["name"] == "acr")
+          assert mapper["protocolMapper"] == "oidc-acr-mapper"
+          assert mapper["config"]["id.token.claim"] == mapper["config"]["access.token.claim"] == "true"
+          action, = (item for item in get("/authentication/required-actions") if item["alias"] == "CONFIGURE_TOTP")
+          assert action["enabled"] is False and action["defaultAction"] is False
+          print("NATIVE_EFFECTIVE_IDENTITY_PASS")
+          """
+
+
+          DEFAULT_ACR_PROBE = r"""
+          async function approveDefaultAcr(page: import('@playwright/test').Page, subject: string, password: string,
+            codes: string[], kc: KeycloakAdapter) {
+           const fetch = nativeTransport({advertisedOrigin: origin, host: await address('keycloak'), port:8443,
+             serverName:'keycloak', caFile:e.private+'/ca/ca.crt', browserRedirects:true});
+           const cookies = new Map<string,string>();
+           const send = async (url: URL, body?: URLSearchParams) => {
+             if (url.origin !== origin) throw new Error('DEFAULT_ACR_ORIGIN_REFUSED');
+             const response = await fetch(url, {method:body?'POST':'GET', headers:{
+               ...(body?{'Content-Type':'application/x-www-form-urlencoded',Origin:origin}:{}),
+               Cookie:[...cookies].map(([name,value])=>name+'='+value).join('; ')
+             }, ...(body?{body}:{})});
+             for (const value of response.headers.getSetCookie()) {
+                const pair = value.split(';')[0]!, separator = pair.indexOf('=');
+                const name=pair.slice(0,separator), data=pair.slice(separator+1);
+                if(data)cookies.set(name,data);else cookies.delete(name);
+             }
+             return response;
+           };
+           const action = (html: string) => {
+             const value=html.match(/<form\b[^>]*\baction=["']([^"']+)["']/)?.[1];
+             if(!value)throw new Error('DEFAULT_ACR_FORM_UNAVAILABLE');
+             const target=new URL(value.replaceAll('&amp;','&'),origin);
+             if(target.origin!==origin || target.pathname!=='/realms/dossiercle/login-actions/authenticate')
+               throw new Error('DEFAULT_ACR_ACTION_REFUSED');
+             return target;
+           };
+           const flow=await kc.begin(origin+'/v1/auth/oidc/callback');
+           if(flow.url.searchParams.get('acr_values')!=='2')throw new Error('DEFAULT_ACR_FIXTURE_INVALID');
+           flow.url.searchParams.delete('acr_values');
+           const login=await send(flow.url);
+           if(login.status!==200)throw new Error('DEFAULT_ACR_LOGIN_REFUSED');
+           const challenge=await send(action(await login.text()),new URLSearchParams({username:subject,password}));
+           if(challenge.status!==200||challenge.headers.has('location'))throw new Error('DEFAULT_ACR_PASSWORD_ONLY_ACCEPTED');
+           const html=await challenge.text();
+           const index=Number(html.match(/Recovery code #(\d+)/)?.[1]);
+           if(!html.includes('id="kc-recovery-code-login-form"')||!Number.isSafeInteger(index)||index<1||index>codes.length)
+             throw new Error('DEFAULT_ACR_FACTOR_MISSING');
+           await page.goto(origin+'/health');
+           if(await page.evaluate(async()=>(await fetch('/v1/session')).status)!==401)
+             throw new Error('DEFAULT_ACR_PREFACTOR_SESSION_OPEN');
+           const accepted=await send(action(html),new URLSearchParams({recoveryCodeInput:codes[index-1]!.trim()}));
+           const location=accepted.headers.get('location');
+           if(accepted.status!==302||!location)throw new Error('DEFAULT_ACR_FACTOR_REFUSED');
+           const verified=await kc.exchange(new URL(location),{verifier:flow.verifier,state:flow.state,nonce:flow.nonce});
+           if(verified.subject!==subject||verified.acr!=='2')throw new Error('DEFAULT_ACR_SIGNED_LOA2_MISSING');
+           console.log('DEFAULT_ACR_NATIVE_PASS');
+          }
+          """
+
+
+          def verify_default_acr(root, step, proof):
+              destination = root / ".local/keycloak-acr"
+              destination.mkdir()
+              name = "s01-default-acr.spec.ts"
+              original = (root / "tests/auth/s01-auth.spec.ts").read_text()
+              entry = "  stage='native-action-cleanup';"
+              require(original.count(entry) == 1, "Synthetic ACR insertion point differs")
+              source = original.replace(entry, "  await approveDefaultAcr(page, invitation.subject, password, recoveryCodes, kc);\n  return;", 1)
+              source = source.replace("from './", "from '../../tests/auth/")
+              source += "\nimport { nativeTransport } from '../../packages/adapters/dist/identity/native-transport.js';\n"
+              source += DEFAULT_ACR_PROBE
+              (destination / name).write_text(source)
+              config = (root / "playwright.config.ts").read_text()
+              require(config.count("testDir: './tests'") == 1, "Synthetic Playwright config differs")
+              (destination / "playwright.config.ts").write_text(config.replace("testDir: './tests'", "testDir: '.'"))
+              log = step("default-acr-omitted", ["pnpm", "exec", "playwright", "test", "--config",
+                         ".local/keycloak-acr/playwright.config.ts", name,
+                         "--grep", "native candidate: recovery confirms signed LOA2 and onboarding with native refresh/local$"])
+              result = log.read_text(errors="replace")
+              require(result.count("DEFAULT_ACR_NATIVE_PASS") == 1 and re.search(r"\b1 passed\b", result),
+                      "Signed default ACR proof unavailable")
+              proof["defaultAcrOmitted"] = {"beforeFactor": 401, "signedAcrAfterFactor": "2",
+                                           "nativeChallenge": "PASS"}
+
+
+          def image_identity(identity, rootfs, target):
+              observed = runtime_command(
+                  "image", "inspect", "--format", "{{json .}}", target,
+              ).stdout
+              value = json.loads(observed)
+              require(value["Id"] == identity["config"] and value["RootFS"]["Layers"] == rootfs,
+                      "Loaded primary runtime image or RootFS differs")
+
+
+          def native_t04(work, archive, tag, identity, config, head, proof):
+              destination = work / "t04-repository"
+              git = ["git", "-C", str(destination)]
+              root = destination / "worktrees/s01-espace-isole"
+              env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+              env["NO_COLOR"] = "1"
+              env["PATH"] = f"{root}/.local/node/bin:{root}/.local/pnpm-native/package:{env['PATH']}"
+              env["PLAYWRIGHT_BROWSERS_PATH"] = str(root / ".local/playwright-browsers")
+              logs = work / "t04-logs"
+              logs.mkdir()
+
+              def invoke(label, command, cwd=root, timeout=900):
+                  log = logs / f"{label}.log"
+                  with log.open("wb") as output:
+                      result = subprocess.run(command, cwd=cwd, env=env, stdout=output,
+                                              stderr=subprocess.STDOUT, timeout=timeout)
+                  require(result.returncode == 0, f"Synthetic T04 step failed: {label}")
+                  return log
+
+              def frozen_tree():
+                  return subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD^{tree}"], text=True).strip()
+
+              invoke("clone", ["git", "clone", "--local", "--no-checkout", str(Path.cwd()), str(destination)], cwd=work)
+              invoke("worktree", git + ["worktree", "add", "-b", "feat/s01-espace-isole", str(root), head], cwd=work)
+              require(subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip() == head,
+                      "Synthetic worktree revision differs")
+              expected_tree = frozen_tree()
+              pin_file = root / "infra/local/versions.json"
+              compose_file = root / "infra/local/compose.yaml"
+              original_pins = json.loads(pin_file.read_bytes())
+              original_compose = json.loads(compose_file.read_bytes())
+              require(original_pins["images"]["keycloak"] == original_compose["services"]["keycloak"]["image"],
+                      "Original Keycloak declarations differ")
+              require("pull_policy" not in original_compose["services"]["keycloak"], "Unexpected Keycloak pull policy")
+              new_pins = json.loads(pin_file.read_bytes())
+              new_compose = json.loads(compose_file.read_bytes())
+              new_pins["images"]["keycloak"] = tag
+              new_compose["services"]["keycloak"].update(image=tag, pull_policy="never")
+              for path, data in ((pin_file, new_pins), (compose_file, new_compose)):
+                  path.write_text(json.dumps(data, indent=2) + "\n")
+
+              def verify_overrides():
+                  observed_pins = json.loads(pin_file.read_bytes())
+                  observed_compose = json.loads(compose_file.read_bytes())
+                  require(observed_pins["images"]["keycloak"] == tag, "Synthetic Keycloak pin differs")
+                  kc = observed_compose["services"]["keycloak"]
+                  require(kc["image"] == tag and kc.pop("pull_policy") == "never", "Synthetic Keycloak override differs")
+                  observed_pins["images"]["keycloak"] = original_pins["images"]["keycloak"]
+                  kc["image"] = original_compose["services"]["keycloak"]["image"]
+                  require(observed_pins == original_pins and observed_compose == original_compose,
+                          "Unapproved synthetic versions or Compose changes")
+                  observed = subprocess.check_output(["git", "-C", str(root), "diff", "--name-only", "HEAD"], text=True)
+                  require(set(observed.splitlines()) == {"infra/local/versions.json", "infra/local/compose.yaml"},
+                          "Unexpected tracked synthetic override")
+                  require(frozen_tree() == expected_tree, "Synthetic qualification checkout changed")
+
+              project = "s01-" + sha256(str(root).encode())[:12]
+              private = Path("/dev/shm") / project
+              require(not private.exists(), "Synthetic project resources already exist")
+              compose = ["docker", "compose", "--env-file", ".local/compose.env", "-f", "infra/local/compose.yaml"]
+              diff_ids = config["rootfs"]["diff_ids"]
+              proof.update({"manifest": identity["manifest"], "config": identity["config"], "checkoutTree": expected_tree,
+                            "rootFsDiffIds": diff_ids, "runtimeChecks": {}, "steps": {}})
+
+              def observe(label):
+                  image_identity(identity, diff_ids, tag)
+                  template = "{{json .}}"
+                  value = json.loads(runtime_command("inspect", "--format", template, project + "-keycloak-1").stdout)
+                  require(value["Image"] == identity["config"] and value["State"]["Running"],
+                          f"Primary running image differs at {label}")
+                  require(value["Config"]["Labels"]["com.docker.compose.project"] == project
+                          and not value["HostConfig"]["PortBindings"], "Unexpected synthetic Keycloak runtime scope")
+                  require(value["Config"]["User"] == f"{os.getuid()}:0", "Synthetic Keycloak owner UID differs")
+                  proof["runtimeChecks"][label] = {"container": value["Id"], "image": value["Image"],
+                                                   "restartCount": value["RestartCount"],
+                                                   "startedAt": value["State"]["StartedAt"]}
+
+              def step(label, command, timeout=900):
+                  log = invoke(label, command, timeout=timeout)
+                  proof["steps"][label] = "PASS"
+                  return log
+
+              runtime_command("image", "load", "--input", str(archive))
+              try:
+                  image_identity(identity, diff_ids, tag)
+                  verify_overrides()
+                  step("healthcheck", ["python3", "scripts/s01-healthcheck-test.py"])
+                  step("bootstrap-readiness", ["python3", "scripts/s01-bootstrap-readiness-test.py"])
+                  step("synthetic-setup", ["bash", "scripts/worktree-setup.sh", "--synthetic"])
+                  observe("afterSetup")
+                  step("install", ["pnpm", "install", "--frozen-lockfile", "--ignore-scripts", "--store-dir", ".local/pnpm-store"])
+                  step("build", ["pnpm", "build"])
+                  step("migrations", ["node", "scripts/s01-control-migrate.mjs"])
+                  step("identity", ["python3", "scripts/s01-identity-setup.py"])
+                  step("bootstrap-transport", ["python3", "scripts/s01-bootstrap-transport-check.py"])
+                  step("privacyidea", ["python3", "scripts/s01-pi-setup.py"])
+                  step("enrollment", ["python3", "scripts/s01-enrollment-transport.py"])
+                  step("coordinator", ["python3", "scripts/s01-coordinator-setup.py"])
+                  observe("beforeIngressRestart")
+                  step("restart-ingress", compose + ["restart", "ingress"])
+                  observe("afterIngressRestart")
+                  verify_identity = work / "identity-readback.py"
+                  verify_identity.write_text(IDENTITY_READBACK)
+                  step("effective-identity", ["python3", str(verify_identity)])
+                  step("unit", ["pnpm", "test:unit"])
+                  step("integration-before-activation", ["pnpm", "test:integration", "--before-activation"])
+                  step("browser", ["pnpm", "exec", "playwright", "install", "--with-deps", "firefox"])
+                  step("t07-native-identity", ["bash", "scripts/s01-t07-identity.sh"])
+                  step("owner-mfa", ["pnpm", "test:auth", "--grep", "T05 native owner MFA"])
+                  step("fixture-manifests", ["node", "scripts/s01-fixture-manifests.mjs", "capture"])
+                  step("t06-start", ["bash", "scripts/s01-t06-start.sh"])
+                  observe("afterT06Start")
+                  auth = step("unfiltered-auth", ["pnpm", "test:auth", "tests/auth/s01-auth.spec.ts"], timeout=2700)
+                  auth_count = re.findall(r"\b(\d+) passed\b", auth.read_text(errors="replace"))
+                  require(len(auth_count) == 1 and int(auth_count[0]) > 0, "Native auth test count unavailable")
+                  proof["authCasesPassed"] = int(auth_count[0])
+                  verify_default_acr(root, step, proof)
+                  observe("afterAuth")
+                  verify_overrides()
+                  step("no-staged-synthetic-secrets", ["python3", "scripts/s01-secret-scan.py"])
+                  step("method", ["bash", "scripts/agentic-check.sh", "--existing"])
+                  step("whitespace", ["git", "diff", "--check"])
+                  proof["overrideComparison"] = "PASS"
+              finally:
+                  try:
+                      if (root / ".local/compose.env").is_file():
+                          invoke("cleanup", compose + ["--profile", "*", "down", "--volumes", "--remove-orphans"])
+                      if private.is_dir():
+                          marker = json.loads((private / "synthetic.json").read_text())
+                          require(marker == {"root": str(root), "project": project}, "Synthetic cleanup marker differs")
+                          shutil.rmtree(private)
+                  finally:
+                      runtime_command("image", "rm", tag)
+
+
+          class CandidateBuild(NamedTuple):
+              context: Path
+              layout: Path
+              archive: Path
+              tag: str
+              config: dict
+              evidence: dict
+
+
+          def qualify(work, proof):
+              head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+              verify_revision(head, os.environ["HEAD_SHA"])
+              recipe = Path("infra/images/s01-keycloak/Dockerfile")
+              pinfile = recipe.with_name("pins.json")
+              pins = json.loads(pinfile.read_bytes())
+              proof.update({
+                  "head": head, "base": os.environ["BASE_SHA"],
+                  "tree": subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], text=True).strip(),
+                  "runId": os.environ["GITHUB_RUN_ID"], "attempt": os.environ["GITHUB_RUN_ATTEMPT"],
+                  "pinsSha256": sha256(pinfile.read_bytes()), "recipeSha256": sha256(recipe.read_bytes()),
+                  "sourceRevision": pins["keycloak"]["revision"], "builder": pins["builder"],
+                  "runtimeParent": pins["parent"], "licenseReview": "Required before distribution",
+              })
+              source = stage_builder(work, pins)
+              proof["resolverInventories"] = acquire(work, pins, source)
+              parent = prepare_parent_layout(work / "parent-oci", pins["parent"])
+              pin = pins["parent"]
+              parent_ref = f"docker.io/{pin['repository']}:{pin['tag']}@{pin['manifest']}"
+              builds = []
+              for label in ("first", "second"):
+                  context = work / f"{label}-context"
+                  stage_image(context, recipe, pins)
+                  distribution = compile_distribution(work, pins, source, context, label)
+                  lifecycle = work / label / f"{label}-lifecycle.log"
+                  lifecycle_sha256 = sha256(lifecycle.read_bytes())
+                  shutil.rmtree(work / label)
+                  tag = f"s01-keycloak-candidate:{secrets.token_hex(6)}"
+                  layout, archive = build_image(work, context, pins, parent_ref, label, tag)
+                  identity, config, _ = identify_image(layout)
+                  verify_layers(layout, identity, config, parent)
+                  build_time = verify_build_time(context / "distribution", pins)
+                  evidence = {"identity": identity, "distribution": distribution, "buildTime": build_time,
+                              "lifecycleLogSha256": lifecycle_sha256}
+                  builds.append(CandidateBuild(context, layout, archive, tag, config, evidence))
+              first, second = builds
+              proof["candidate"] = first.evidence["identity"]
+              proof["builds"] = {"primary": first.evidence, "secondary": second.evidence}
+              require(first.evidence["distribution"] == second.evidence["distribution"], "Guava distribution receipts differ")
+              require(first.evidence["buildTime"] == second.evidence["buildTime"], "Build timestamps differ")
+              contexts = [entry.context for entry in builds]
+              jars = [context / "distribution/lib/quarkus/generated-bytecode.jar" for context in contexts]
+              proof["reproduction"] = {
+                  "manifestsEqual": first.evidence["identity"]["manifest"] == second.evidence["identity"]["manifest"],
+                  "differentLayers": compare_oci(first.layout, second.layout, (first.tag, second.tag),
+                                                 tuple(sha256(jar.read_bytes()) for jar in jars)),
+                  "differentJarMembers": compare_generated(*jars),
+                  "recorders": inspect_recorders(work, source, pins, contexts),
+              }
+              fixture = make_fixture(work, source, pins)
+              for label, (_, layout, archive, tag, config, evidence) in zip(("primary", "secondary"), builds, strict=True):
+                  identity = evidence["identity"]
+                  evidence["native"] = native_smoke(archive, tag, identity, config, fixture, pins)
+                  scan_dir = work / f"{label}-scan"
+                  scan_dir.mkdir()
+                  scan_candidate(scan_dir, pins, layout, identity, evidence)
+                  shutil.rmtree(scan_dir / "trivy-cache")
+              proof["primaryT04"] = {}
+              native_t04(work, first.archive, first.tag, first.evidence["identity"], first.config, head, proof["primaryT04"])
+
+
+          runner_temp = Path(os.environ["RUNNER_TEMP"])
+          proof = {"scope": "Synthetic candidate with no application adoption"}
+          try:
+              with TemporaryDirectory(prefix="s01-keycloak-", dir=runner_temp) as temp:
+                  qualify(Path(temp), proof)
+              proof["status"] = "PASS"
+          except (QualificationError, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+              proof.update(status="BLOCKED", reason=str(error) if isinstance(error, QualificationError) else type(error).__name__)
+          output = runner_temp / "s01-keycloak-evidence.json"
+          output.write_text(json.dumps(proof, indent=2) + "\n")
+          with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a") as summary:
+              summary.write(f"### S01 Keycloak candidate\n\n**{proof['status']}**\n\n")
+              if "reason" in proof:
+                  summary.write(proof["reason"] + "\n")
+          raise SystemExit(0 if proof["status"] == "PASS" else 1)
+          PYTHON
+      - name: Retain sanitized candidate evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: s01-keycloak-candidate-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/s01-keycloak-evidence.json
+          if-no-files-found: error
+          retention-days: 7

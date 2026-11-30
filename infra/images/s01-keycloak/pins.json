@@ -1,0 +1,156 @@
+{
+  "platform": "linux/amd64",
+  "sourceDateEpoch": 1793896020,
+  "keycloak": {
+    "version": "26.8.2",
+    "revision": "e514445f9dcdabc5bdcf67cab56c1e49655de067",
+    "archive": {
+      "url": "https://codeload.github.com/keycloak/keycloak/tar.gz/e514445f9dcdabc5bdcf67cab56c1e49655de067",
+      "bytes": 52111961,
+      "sha256": "63e245b0327b20780a91afda9c13a79e05449a121c964b6ecb733811539be83c"
+    },
+    "originalPomSha256": "c547dbbab3c84dd12747b98f04241879d1bbc36a2ea8f76b8369ab6e5f3e00ef",
+    "patchedPomSha256": "d61bb172600129e876a1a6fb4e90c9bdc01c0e768ca6e322a5e728495e64b431",
+    "guava": {
+      "version": "33.7.2-jre",
+      "sha256": "b530942257fb935f8b2cfaa5f8eb5bd59c555fd8e8d01b8ce98912e077ea606c"
+    },
+    "license": "Apache-2.0"
+  },
+  "builder": {
+    "image": "node:24.9.0-bookworm-slim@sha256:fc1f67e84e3fd5e1a1e5d47d99736a5ba2d66268b9125700b0f2faf13884be5d",
+    "config": "sha256:57681406540fdbaf662b225534c9c3aa7be4abba67544208927de16400411ac5",
+    "nodeSha256": "3dc61cdcc38781a678b31903d2f69ed16094206e2258df53a4eb2c0fe4f0a793"
+  },
+  "jdk": {
+    "url": "https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13.1%2B2/OpenJDK21U-jdk_x64_linux_hotspot_21.0.13.1_2.tar.gz",
+    "bytes": 207869899,
+    "sha256": "bb8a93f9ae6e7a693b2b721e85dbeff26ae1a77447985a8d7afcdd9c7cf6222e"
+  },
+  "maven": {
+    "url": "https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/3.9.16/apache-maven-3.9.16-bin.zip",
+    "bytes": 9395475,
+    "sha256": "5af3b743dd8b876b5c45da33b676251e5f1687712644abb4ee519ca56e1d89ce",
+    "inventorySha256": "e49cbea7f067a743dc7f7527cc11d4b203568c13a2d3a9292eaf8d0303d38545",
+    "inventoryFiles": 7754,
+    "lifecycle": {
+      "coordinates": [
+        "org.infinispan.protostream:protostream-processor:6.0.7",
+        "io.quarkus:quarkus-extension-processor:3.40.1.1",
+        "org.apache.httpcomponents:httpmime:4.5.14"
+      ],
+      "inventorySha256": "7a7bc9d6f300aed3bb4ab144e3ecb7fc7fa2f16b4d1a418448dcc0d5086bfc4e",
+      "inventoryFiles": 7786,
+      "platformProperties": "io.quarkus.platform:quarkus-bom-quarkus-platform-properties:3.40.1.1:properties"
+    }
+  },
+  "pnpm": {
+    "url": "https://registry.npmjs.org/pnpm/-/pnpm-11.1.1.tgz",
+    "bytes": 4223291,
+    "sha256": "05b282d06332295c736f0b20c8bdf185325bf1bca682c91ed81154a3c6851cc0",
+    "inventorySha256": "5f75444928557f976a3c635c0f40c5472f7ddf9c51f88db15c9927478c0d528a",
+    "inventoryFiles": 57644,
+    "lockSha256": "1561f9d38f68cefc87d1a99cc0a21aa73d418456a0936b7c59b2ef68ebda9e84"
+  },
+  "jre": {
+    "url": "https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13.1%2B2/OpenJDK21U-jre_x64_alpine-linux_hotspot_21.0.13.1_2.tar.gz",
+    "bytes": 52334950,
+    "sha256": "72835f41a468ae949fc058f8ec6a73d303ca3e5ea165621e08aacb36bb537bba",
+    "cacertsSha256": "868c92b50f99bcb97b1b84b87850a69623264972b3e18e868646a894535980a5"
+  },
+  "provider": {
+    "url": "https://github.com/privacyidea/keycloak-provider/releases/download/v1.8.0/PrivacyIDEA-Keycloak-Provider-1.8.0.jar",
+    "sha256": "a825dac9bfecab6021f36eaf5482b1c7f429e8e319b9d40f63491795b7382ba6",
+    "license": "Apache-2.0"
+  },
+  "parent": {
+    "repository": "library/alpine",
+    "tag": "3.22",
+    "index": "sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f",
+    "manifest": "sha256:9db2934886712d877c932e07249c75a59e6ca27adfbccc05261987a17bef2d63",
+    "config": "sha256:812e99317af7009fea987b5ad913e63f8494c2d6e596b59b6ac8b8f91f7766e8"
+  },
+  "apk": [
+    {
+      "name": "bash-5.2.37-r0",
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/x86_64/bash-5.2.37-r0.apk",
+      "sha256": "8218982214f1b51f520d282b0c81d654846e974ce009e758acc6187bd64fe228",
+      "bytes": 447041
+    },
+    {
+      "name": "readline-8.2.13-r1",
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/x86_64/readline-8.2.13-r1.apk",
+      "sha256": "520fa586c689144928191bee13e2c85ff4e170ad87d1471ec48e3e97611673d8",
+      "bytes": 120574
+    },
+    {
+      "name": "libncursesw-6.5_p20250503-r0",
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/x86_64/libncursesw-6.5_p20250503-r0.apk",
+      "sha256": "aeafdfca68147b014705b4e2564639ade6345198debb522f2c6c51d32e417651",
+      "bytes": 159016
+    },
+    {
+      "name": "ncurses-terminfo-base-6.5_p20250503-r0",
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/x86_64/ncurses-terminfo-base-6.5_p20250503-r0.apk",
+      "sha256": "0815a5f0403974bb9c34d456e71dc9c0222cb5455d393bc63c44b573da3d7fe0",
+      "bytes": 21767
+    },
+    {
+      "name": "alsa-lib-1.2.14-r0",
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/x86_64/alsa-lib-1.2.14-r0.apk",
+      "sha256": "adab6ff082d6e2536a27b27b545651a2d24851ba0a4125d812eab392699ac07a",
+      "bytes": 467605
+    },
+    {
+      "name": "libcrypto3-3.5.9-r2",
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/x86_64/libcrypto3-3.5.9-r2.apk",
+      "sha256": "931ac2f8cd696a47221b6317f650eb5e0ed5bf8f04d34ae7b9573027801d3544",
+      "bytes": 1986919
+    },
+    {
+      "name": "libssl3-3.5.9-r2",
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/x86_64/libssl3-3.5.9-r2.apk",
+      "sha256": "678f241a05f34858762790eac31599def62e3963702d13c62b0aa4720681fea1",
+      "bytes": 383787
+    }
+  ],
+  "buildkit": "moby/buildkit:v0.35.1@sha256:7583a0667093d941826bcd1d2878d6a360dfd08a82c93e6d6a6f6cce78801e12",
+  "trivy": {
+    "version": "0.76.1",
+    "url": "https://github.com/aquasecurity/trivy/releases/download/v0.76.1/trivy_0.76.1_Linux-64bit.tar.gz",
+    "sha256": "c7cbe3137fb8a48a17574bede3dd6beb16742d1e9772929940fc90082c39d9c0",
+    "databases": {
+      "vulnerability": {
+        "repository": "ghcr.io/aquasecurity/trivy-db",
+        "tag": "2"
+      },
+      "java": {
+        "repository": "ghcr.io/aquasecurity/trivy-java-db",
+        "tag": "1"
+      }
+    }
+  },
+  "syft": {
+    "version": "1.55.0",
+    "url": "https://github.com/anchore/syft/releases/download/v1.55.0/syft_1.55.0_linux_amd64.tar.gz",
+    "sha256": "bb65249542db5fedeeb4d3f9b018b75e7264dbfbbb10486f044581a92f90490d"
+  },
+  "kiota": {
+    "version": "1.32.4",
+    "url": "https://github.com/microsoft/kiota/releases/download/v1.32.4/linux-x64.zip",
+    "bytes": 37882254,
+    "sha256": "a7748967fa17a0f8d5fa092891e190240663eb4d2b7cb132af4ab45eedcda92a",
+    "compilerLibraries": {
+      "icu": {
+        "url": "https://deb.debian.org/debian/pool/main/i/icu/libicu72_72.1-3+deb12u1_amd64.deb",
+        "bytes": 9376124,
+        "sha256": "f7f6f99c6d7b025914df2447fc93e11d22c44c0c8bdd8b6f36691c9e7ddcef88"
+      },
+      "ssl": {
+        "url": "https://deb.debian.org/debian-security/pool/updates/main/o/openssl/libssl3_3.0.22-1~deb12u2_amd64.deb",
+        "bytes": 2039888,
+        "sha256": "cb4784740daa9b3b0eaea2b444bbefa686794afbbf3d678d238c1fd9875f2efd"
+      }
+    }
+  }
+}
