@@ -1,0 +1,406 @@
+{
+  "parent": {
+    "tag": "python:3.12.16-alpine3.24",
+    "index": "sha256:c5ba3deef00c7758561a0f03c26f44f10589263d40e732b8748e0d1f38f6dd89",
+    "manifest": "sha256:a61cbd76a882645de7f91423329fe43a67eed60d7da24f9e5331414bb3618b20",
+    "config": "sha256:4076016aea5420e5c87eb52280edfc527ace1ce31dc1c9288b1cc4ef9a0e8905",
+    "platform": "linux/amd64",
+    "alpineRelease": "3.24.4",
+    "apkTools": "3.0.9-r0"
+  },
+  "buildkit": "moby/buildkit:v0.35.1@sha256:7583a0667093d941826bcd1d2878d6a360dfd08a82c93e6d6a6f6cce78801e12",
+  "sourceDateEpoch": 1700000000,
+  "source": {
+    "url": "https://files.pythonhosted.org/packages/9d/af/182eb91b0df3fe75c4d9f26fe70684569566745f6ba7e5c9c73a862c5252/cryptography-50.0.2.tar.gz",
+    "sha256": "7b46165bb56eb4704e2eaaf86f3c940d19154535d9b0ca7d6d590b04060e00d5",
+    "bytes": 880623
+  },
+  "cargoLockSha256": "98778208027ce05bfff0db88c290f28355eb20e685f0c728775359fb91a1a4c4",
+  "rustVersion": "1.96.1",
+  "crates": {
+    "asn1-0.24.1.crate": {
+      "url": "https://static.crates.io/crates/asn1/asn1-0.24.1.crate",
+      "sha256": "c9795210620c0cb3f9a7ce4f882808c38e1ef7b347c90591dceae0886e031fb1",
+      "bytes": 50502
+    },
+    "asn1_derive-0.24.1.crate": {
+      "url": "https://static.crates.io/crates/asn1_derive/asn1_derive-0.24.1.crate",
+      "sha256": "909e307f1cc32bb8bccbd98f446e6d1bf03fa30f7b53a4337da7181ad30fa11a",
+      "bytes": 9534
+    },
+    "base64-0.23.0.crate": {
+      "url": "https://static.crates.io/crates/base64/base64-0.23.0.crate",
+      "sha256": "b25655df2c3cdd83c5e5b293b88acd880332b2ddadd7c30ac43144fdc0033da9",
+      "bytes": 93578
+    },
+    "bitflags-2.13.1.crate": {
+      "url": "https://static.crates.io/crates/bitflags/bitflags-2.13.1.crate",
+      "sha256": "b588b76d00fde79687d7646a9b5bdf3cc0f655e0bbd080335a95d7e96f3587da",
+      "bytes": 51395
+    },
+    "cc-1.4.0.crate": {
+      "url": "https://static.crates.io/crates/cc/cc-1.4.0.crate",
+      "sha256": "5add81bb678e6cb321aff7fa0dc7689ad82b112dbc032cea19f91d6b8e3582b9",
+      "bytes": 97878
+    },
+    "cfg-if-1.0.4.crate": {
+      "url": "https://static.crates.io/crates/cfg-if/cfg-if-1.0.4.crate",
+      "sha256": "9330f8b2ff13f34540b44e946ef35111825727b38d33286ef986142615121801",
+      "bytes": 9360
+    },
+    "find-msvc-tools-0.1.9.crate": {
+      "url": "https://static.crates.io/crates/find-msvc-tools/find-msvc-tools-0.1.9.crate",
+      "sha256": "5baebc0774151f905a1a2cc41989300b1e6fbb29aff0ceffa1064fdd3088d582",
+      "bytes": 31493
+    },
+    "foreign-types-0.3.2.crate": {
+      "url": "https://static.crates.io/crates/foreign-types/foreign-types-0.3.2.crate",
+      "sha256": "f6f339eb8adc052cd2ca78910fda869aefa38d22d5cb648e6485e4d3fc06f3b1",
+      "bytes": 7504
+    },
+    "foreign-types-shared-0.1.1.crate": {
+      "url": "https://static.crates.io/crates/foreign-types-shared/foreign-types-shared-0.1.1.crate",
+      "sha256": "00b0228411908ca8685dba7fc2cdd70ec9990a6e753e89b6ac91a84c40fbaf4b",
+      "bytes": 5672
+    },
+    "heck-0.5.0.crate": {
+      "url": "https://static.crates.io/crates/heck/heck-0.5.0.crate",
+      "sha256": "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea",
+      "bytes": 11517
+    },
+    "itoa-1.0.18.crate": {
+      "url": "https://static.crates.io/crates/itoa/itoa-1.0.18.crate",
+      "sha256": "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682",
+      "bytes": 15935
+    },
+    "libc-0.2.189.crate": {
+      "url": "https://static.crates.io/crates/libc/libc-0.2.189.crate",
+      "sha256": "3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2",
+      "bytes": 851502
+    },
+    "once_cell-1.21.4.crate": {
+      "url": "https://static.crates.io/crates/once_cell/once_cell-1.21.4.crate",
+      "sha256": "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50",
+      "bytes": 35010
+    },
+    "openssl-0.10.81.crate": {
+      "url": "https://static.crates.io/crates/openssl/openssl-0.10.81.crate",
+      "sha256": "77823a27f0babb03091cb9ed9ef80af3b39dbc82f97e8fa530374b7dafd87a45",
+      "bytes": 311187
+    },
+    "openssl-macros-0.1.1.crate": {
+      "url": "https://static.crates.io/crates/openssl-macros/openssl-macros-0.1.1.crate",
+      "sha256": "a948666b637a0f465e8564c73e89d4dde00d72d4d473cc972f390fc3dcee7d9c",
+      "bytes": 5601
+    },
+    "openssl-sys-0.9.117.crate": {
+      "url": "https://static.crates.io/crates/openssl-sys/openssl-sys-0.9.117.crate",
+      "sha256": "b47e7e6bb2c38cd930d25a23b40fa52e068c10e85f3e03a7f5ba5aaca5713695",
+      "bytes": 76045
+    },
+    "pem-4.0.0.crate": {
+      "url": "https://static.crates.io/crates/pem/pem-4.0.0.crate",
+      "sha256": "d354a98a3d1251555de99e8fdd8afda05573c31b82f59063a7b0a29b5527f120",
+      "bytes": 18770
+    },
+    "pkg-config-0.3.33.crate": {
+      "url": "https://static.crates.io/crates/pkg-config/pkg-config-0.3.33.crate",
+      "sha256": "19f132c84eca552bf34cab8ec81f1c1dcc229b811638f9d283dceabe58c5569e",
+      "bytes": 21590
+    },
+    "portable-atomic-1.14.0.crate": {
+      "url": "https://static.crates.io/crates/portable-atomic/portable-atomic-1.14.0.crate",
+      "sha256": "3d20d5497ef88037a52ff98267d066e7f11fcc5e99bbfbd58a42336193aacec3",
+      "bytes": 200703
+    },
+    "proc-macro2-1.0.107.crate": {
+      "url": "https://static.crates.io/crates/proc-macro2/proc-macro2-1.0.107.crate",
+      "sha256": "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9",
+      "bytes": 59588
+    },
+    "pyo3-0.29.2.crate": {
+      "url": "https://static.crates.io/crates/pyo3/pyo3-0.29.2.crate",
+      "sha256": "4688ddedf473e32662b9b067670129a8afb8c18e351482c70d62ba4a88171e8b",
+      "bytes": 1255741
+    },
+    "pyo3-build-config-0.29.2.crate": {
+      "url": "https://static.crates.io/crates/pyo3-build-config/pyo3-build-config-0.29.2.crate",
+      "sha256": "f41027e41b4bd03f6e60f9f417fe24a6341a6bb744edd62b6f709f2a52ea30e9",
+      "bytes": 41104
+    },
+    "pyo3-ffi-0.29.2.crate": {
+      "url": "https://static.crates.io/crates/pyo3-ffi/pyo3-ffi-0.29.2.crate",
+      "sha256": "e591a95526fead067432c3b3a33fc74770b87b1e04e73671090d9c2055a2b327",
+      "bytes": 90029
+    },
+    "pyo3-macros-0.29.2.crate": {
+      "url": "https://static.crates.io/crates/pyo3-macros/pyo3-macros-0.29.2.crate",
+      "sha256": "73225868fc1cd84eef2c3c230ddb91273bf1de46aeb8a4248da76d32a0924a1c",
+      "bytes": 9044
+    },
+    "pyo3-macros-backend-0.29.2.crate": {
+      "url": "https://static.crates.io/crates/pyo3-macros-backend/pyo3-macros-backend-0.29.2.crate",
+      "sha256": "571575aa3749fa6216757dd47d2a3e7ef360f329a40f0666a9fbd14889024952",
+      "bytes": 93749
+    },
+    "quote-1.0.47.crate": {
+      "url": "https://static.crates.io/crates/quote/quote-1.0.47.crate",
+      "sha256": "1fbf4db142a473a8d80c26bbf18454ed458bf8d26c8219c331daecfdbd079001",
+      "bytes": 31622
+    },
+    "self_cell-1.3.0.crate": {
+      "url": "https://static.crates.io/crates/self_cell/self_cell-1.3.0.crate",
+      "sha256": "2ab42ca02749e120097e328d91d415325bdf43b1c72c4c8badf37375fe40a813",
+      "bytes": 23869
+    },
+    "shlex-2.0.1.crate": {
+      "url": "https://static.crates.io/crates/shlex/shlex-2.0.1.crate",
+      "sha256": "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba",
+      "bytes": 19332
+    },
+    "syn-2.0.119.crate": {
+      "url": "https://static.crates.io/crates/syn/syn-2.0.119.crate",
+      "sha256": "872831b642d1a07999a962a351ed35b955ea2cfc8f3862091e2a240a84f17297",
+      "bytes": 307407
+    },
+    "target-lexicon-0.13.5.crate": {
+      "url": "https://static.crates.io/crates/target-lexicon/target-lexicon-0.13.5.crate",
+      "sha256": "adb6935a6f5c20170eeceb1a3835a49e12e19d792f6dd344ccc76a985ca5a6ca",
+      "bytes": 26928
+    },
+    "unicode-ident-1.0.24.crate": {
+      "url": "https://static.crates.io/crates/unicode-ident/unicode-ident-1.0.24.crate",
+      "sha256": "e6e4313cd5fcd3dad5cafa179702e2b244f760991f45397d14d4ebf38247da75",
+      "bytes": 49298
+    },
+    "vcpkg-0.2.15.crate": {
+      "url": "https://static.crates.io/crates/vcpkg/vcpkg-0.2.15.crate",
+      "sha256": "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426",
+      "bytes": 228735
+    }
+  },
+  "alpineApks": {
+    "krb5-libs-1.22.3-r0.apk": {
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/x86_64/krb5-libs-1.22.3-r0.apk",
+      "bytes": 767104,
+      "sha256": "fad5b46a953e6a37a1bb61a84538fa08ecb6a07816f439eb06f2735aebfcbfbf"
+    },
+    "zlib-1.4-r0.apk": {
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/x86_64/zlib-1.4-r0.apk",
+      "bytes": 56761,
+      "sha256": "7b05bc778b8b25cd880835b40114182bd4d1581717504d0129c810c0a14291cb"
+    },
+    "libgcc-15.2.0-r5.apk": {
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/x86_64/libgcc-15.2.0-r5.apk",
+      "bytes": 80348,
+      "sha256": "393dcd32629f06d7d85409c272d142d0c082772d10b87ef55ee82f47de3be637"
+    },
+    "jansson-2.15.0-r0.apk": {
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/x86_64/jansson-2.15.0-r0.apk",
+      "bytes": 48950,
+      "sha256": "7681b41486e1f2b2efce11875c839533464ae8857d30fc49130f0039c6585fdb"
+    },
+    "libstdc++-15.2.0-r5.apk": {
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/x86_64/libstdc++-15.2.0-r5.apk",
+      "bytes": 961295,
+      "sha256": "14c987b556f5385a5db18376e788c75f37d85321b8dc1920d926ea7daac1d6f6"
+    },
+    "zstd-libs-1.6.0-r1.apk": {
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/x86_64/zstd-libs-1.6.0-r1.apk",
+      "bytes": 347838,
+      "sha256": "69243fd7b0633f20fee47ccf566ecfe2802a7a9d18700f10abc54aa8060774ab"
+    },
+    "binutils-2.45.1-r1.apk": {
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/x86_64/binutils-2.45.1-r1.apk",
+      "bytes": 3229647,
+      "sha256": "15682887459d216585feb438bbfb7ec63e1f33e77c453f44637d2d9d8c35977d"
+    },
+    "libgcc-static-15.2.0-r5.apk": {
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/x86_64/libgcc-static-15.2.0-r5.apk",
+      "bytes": 2249602,
+      "sha256": "563244a562f5c48b921f7f0b4a571e373cfcba65175fe2d4f752c5f975738bcd"
+    },
+    "libgomp-15.2.0-r5.apk": {
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/x86_64/libgomp-15.2.0-r5.apk",
+      "bytes": 153729,
+      "sha256": "e7204aad00e31d544e0a34eac5a7eb7d3586d2b7b22afd6e5907189c4e0337cc"
+    },
+    "libatomic-15.2.0-r5.apk": {
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/x86_64/libatomic-15.2.0-r5.apk",
+      "bytes": 10241,
+      "sha256": "c5ec550c73dd7b4e81e206fdff3cf4c46b0ae1b29fec1db5cd4e12d88416abbf"
+    },
+    "gmp-6.3.0-r4.apk": {
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/x86_64/gmp-6.3.0-r4.apk",
+      "bytes": 220074,
+      "sha256": "85323ef5bce8ff234736dc2d6592ea37aebdc6348a531e27430bdfe38364d256"
+    },
+    "isl26-0.26-r2.apk": {
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/x86_64/isl26-0.26-r2.apk",
+      "bytes": 915985,
+      "sha256": "30999fb66e296c8ea7aa102cad0d3095519b3022abb622d2951dd29367310ea9"
+    },
+    "mpfr4-4.2.2-r0.apk": {
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/x86_64/mpfr4-4.2.2-r0.apk",
+      "bytes": 313348,
+      "sha256": "93620a803d416e8c05150fb14413796df14ea370322dff6bd106455deab15646"
+    },
+    "mpc1-1.3.1-r1.apk": {
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/x86_64/mpc1-1.3.1-r1.apk",
+      "bytes": 48549,
+      "sha256": "c2247438e163f1c11646428f07576ceb3cf3167f9a9a5c6526021f778d77adb6"
+    },
+    "gcc-15.2.0-r5.apk": {
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/x86_64/gcc-15.2.0-r5.apk",
+      "bytes": 60496469,
+      "sha256": "d1d482472ed91240731c60dbae8176bc1e32e1dfb694856da6759f6d32716325"
+    },
+    "musl-dev-1.2.6-r3.apk": {
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/x86_64/musl-dev-1.2.6-r3.apk",
+      "bytes": 3422063,
+      "sha256": "310b51cff12e1d5ce5f135c558a82e2550427da5465bbd16c9ff9b05e63ee3d9"
+    },
+    "libxml2-2.13.9-r5.apk": {
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/x86_64/libxml2-2.13.9-r5.apk",
+      "bytes": 495894,
+      "sha256": "b7d56295eab909875e724992b53ccc242fa792b40d682f303595f958a97b0224"
+    },
+    "llvm22-libs-22.1.3-r1.apk": {
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/x86_64/llvm22-libs-22.1.3-r1.apk",
+      "bytes": 67286392,
+      "sha256": "dec15bdd29b6ec7fc22aee43bac153a22e6b132c599e5e5d9ccd0d159eae764f"
+    },
+    "scudo-malloc-22.1.3-r0.apk": {
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/x86_64/scudo-malloc-22.1.3-r0.apk",
+      "bytes": 55360,
+      "sha256": "3a34e54040c95c585a49fcb0d07e794cc0e9093d1dd61860a508c300d0edf3d4"
+    },
+    "rust-1.96.1-r0.apk": {
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/x86_64/rust-1.96.1-r0.apk",
+      "bytes": 74337914,
+      "sha256": "09adcccc230473a82c6e95875a9ca3d705013e3de58e651f029dcf8e4bf82f1d"
+    },
+    "brotli-libs-1.2.1-r0.apk": {
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/x86_64/brotli-libs-1.2.1-r0.apk",
+      "bytes": 429435,
+      "sha256": "62a7e37e43bbfc1f8525a00ad2125fd5897135dc93b849733884cb78ffd8e26c"
+    },
+    "c-ares-1.34.9-r0.apk": {
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/x86_64/c-ares-1.34.9-r0.apk",
+      "bytes": 113179,
+      "sha256": "3539a3e11c1ef1516117d8179a546ac882086e94e0d78ad51d687b3fa2b3b5f2"
+    },
+    "libunistring-1.4.2-r0.apk": {
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/x86_64/libunistring-1.4.2-r0.apk",
+      "bytes": 743597,
+      "sha256": "3aa6030e603e34d96192742f327c0509f409c6769ce2e7b1463685dede38d714"
+    },
+    "libidn2-2.3.8-r0.apk": {
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/x86_64/libidn2-2.3.8-r0.apk",
+      "bytes": 104623,
+      "sha256": "7d038ac558dde464964b033ce5126dd2eaf84cc414dc15e77c5424a321d0ebee"
+    },
+    "nghttp2-libs-1.70.0-r0.apk": {
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/x86_64/nghttp2-libs-1.70.0-r0.apk",
+      "bytes": 63259,
+      "sha256": "f0c4014eb2f10308dcdfd84cd49c121673c7b78cb8182b6e7a1388d8ae112a3b"
+    },
+    "libpsl-0.21.5-r3.apk": {
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/x86_64/libpsl-0.21.5-r3.apk",
+      "bytes": 54692,
+      "sha256": "ec665a344b6e887f00f0a47015cc732c3a281b69e84641dc8662ea234fde6cdb"
+    },
+    "libcurl-8.23.0-r0.apk": {
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/x86_64/libcurl-8.23.0-r0.apk",
+      "bytes": 364567,
+      "sha256": "1f70ca404818805a6465b615bbfe84ef861488a963d7e630108ebd7fbaa51665"
+    },
+    "libssh2-1.11.1-r4.apk": {
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/x86_64/libssh2-1.11.1-r4.apk",
+      "bytes": 112919,
+      "sha256": "13f707f411380e1e195e590ba80bce4c2406ffed6b28ef03f75043b45db156d5"
+    },
+    "cargo-1.96.1-r0.apk": {
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/x86_64/cargo-1.96.1-r0.apk",
+      "bytes": 9885432,
+      "sha256": "5d5c394ba9805bc2af0cd7ffee8b66c9e541ff37a5629515cd2d3ce28aa0b5ac"
+    },
+    "linux-headers-7.0.0-r1.apk": {
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/x86_64/linux-headers-7.0.0-r1.apk",
+      "bytes": 2000169,
+      "sha256": "c4535f3f0dc6fd4d80efa7ff2a7a72a2d3f8dae31e2587c0785cc3243889cdf2"
+    },
+    "pkgconf-2.5.1-r0.apk": {
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/x86_64/pkgconf-2.5.1-r0.apk",
+      "bytes": 53905,
+      "sha256": "20cc47b76b82e9424a35ecc4fdd7bd904ef49ada1684214910fae31bc0cab737"
+    },
+    "zlib-dev-1.4-r0.apk": {
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/x86_64/zlib-dev-1.4-r0.apk",
+      "bytes": 34787,
+      "sha256": "889ed6014fc9acb815a7755732d4099bd84b1176b4845853bb050361d8b876b2"
+    }
+  },
+  "opensslProviderAssetsSha256": {
+    "qualify.py": "5d66fbe9640f5cefb0321282f1309c2142141f77802dc790012ae6cd25fd44b6",
+    "Dockerfile": "213982aeddff1ccdb7541fcfcd23d35f4621986441bce2114bd5b44e06ba224c",
+    "pins.json": "3ea76a29e006ac03db254d5cf979c28debb0be55325e0a3e0612401ae238c810"
+  },
+  "opensslCanonicalPayloadSha256": {
+    "libcrypto3-3.5.9-r2.apk": "def4b52d597171836f35c48b9c9cdd87b6b02110b0a7bc64db657aa883c22553",
+    "libssl3-3.5.9-r2.apk": "da7ccd89620e2f9820fb3baff334053d044285446a1ab8962f09c1275bf2ccef",
+    "openssl-3.5.9-r2.apk": "b43647cc0b8b1c7ecbcb11e195d24eb4ec5161de896f550846823b8d1a86ec6a",
+    "openssl-dbg-3.5.9-r2.apk": "eeb02784e3c0196034e4430170a2fb6d05df56278099d3e2e2677ad1f67d8e3f",
+    "openssl-dev-3.5.9-r2.apk": "3dca37005191a1ecb9302891cd31b8d0eb0ba3e961e98a12efda87155ce5002e",
+    "openssl-doc-3.5.9-r2.apk": "30ca72acb4707dcd5f0741f0ba6a74de34ee9363c2eff0097f188b5950f31889",
+    "openssl-fips-3.5.9-r2.apk": "1b8e7a2e1c0349c08994306a80a4dc5127cc65197675a8401aea57d23a64d4a7",
+    "openssl-libs-static-3.5.9-r2.apk": "46f0ca9bdc8a61434e3d37d3a16c51ef1264aa8d9e8303a2233d5f08b3313008",
+    "openssl-misc-3.5.9-r2.apk": "3d3748ad301a9da2b3ccea5fff4d6d8943c1ffec6297c6807f1faa00dbdcc6ee"
+  },
+  "opensslBuilderApks": [
+    "libcrypto3-3.5.9-r2.apk",
+    "libssl3-3.5.9-r2.apk",
+    "openssl-dev-3.5.9-r2.apk"
+  ],
+  "opensslElfSha256": {
+    "/usr/lib/libcrypto.so.3": "386e453fa3b927afe96abe75b2c32390901c8bae90732752d91889f73eea0ec9",
+    "/usr/lib/libssl.so.3": "f0725352ae29dd5c5200e0c196653abe12342c7ec92ec27d779dfb41bc046eba"
+  },
+  "wheels": {
+    "maturin": {
+      "url": "https://files.pythonhosted.org/packages/1a/bd/9c0d5d6983905ce2c9edaa073a7e89355a9cf7f396988e05d32f1c37785d/maturin-1.14.1-py3-none-manylinux_2_12_x86_64.manylinux2010_x86_64.musllinux_1_1_x86_64.whl",
+      "sha256": "dfc54ae32e6fcb18302193ab9a30b0b25eefffba994ae13238974805533ef75e",
+      "bytes": 10627576
+    },
+    "setuptools": {
+      "url": "https://files.pythonhosted.org/packages/ef/55/6dc6d6bb953bdfc52519a0059592c52b6e3b8ad51cf8256dffceb55b0610/setuptools-84.2.1-py3-none-any.whl",
+      "sha256": "ca140b45d5325a9478f880e351484f62fef15f336462e449ca0c03c873d589c2",
+      "bytes": 876263
+    },
+    "cffi": {
+      "url": "https://files.pythonhosted.org/packages/cb/52/3fa190537004dd7f0ab860a6dc7c0175b8667f68d1e618a46f5498d30250/cffi-2.1.1-cp312-cp312-musllinux_1_2_x86_64.whl",
+      "sha256": "210019b6c7cf07f081b4c54635c8cf744377001350e29cc0f81c4377b4797735",
+      "bytes": 223597
+    },
+    "pyOpenSSL": {
+      "url": "https://files.pythonhosted.org/packages/51/ad/2cf6d3fa2fae5c79e1ed9960c0d42badd0f94d81dd12b50604cdc839e648/pyopenssl-26.4.0-py3-none-any.whl",
+      "sha256": "f0eb0cb2d581d3ad2b9c489468485e7f2ab6727d08401bcf9d824c3caddf3c1c",
+      "bytes": 56026
+    },
+    "pycparser": {
+      "url": "https://files.pythonhosted.org/packages/90/11/0e6f11117525ff0eec40ebac3d313376f102df93ca44ad9e893ee85e4f89/pycparser-3.11-py3-none-any.whl",
+      "sha256": "51d5a8ba2be0bbe440b99d2112604c95bbbc3c2748a64260186c541e1729cd80",
+      "bytes": 51178
+    },
+    "typing_extensions": {
+      "url": "https://files.pythonhosted.org/packages/49/d3/b8441a820a491ddfc024b0b0cf0393375b75ea13866d9c66727e54c2fc80/typing_extensions-4.16.0-py3-none-any.whl",
+      "sha256": "481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8",
+      "bytes": 45571
+    }
+  },
+  "runtimeLibgcc": {
+    "apk": "libgcc-15.2.0-r5.apk",
+    "elfPath": "/usr/lib/libgcc_s.so.1",
+    "elfSha256": "5ea51dd885b6fc691eccc569d0bda739204204f6161e97075b26dc9c050d1ca1"
+  }
+}
