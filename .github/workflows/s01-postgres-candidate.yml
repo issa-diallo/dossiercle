@@ -13,7 +13,7 @@ permissions:
 jobs:
   qualify:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 100
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -27,12 +27,14 @@ jobs:
         run: |
           umask 077
           python3 - <<'PYTHON'
+          from datetime import datetime, timedelta, timezone
           import hashlib
           import io
           import json
           import os
           from pathlib import Path, PurePosixPath
           import re
+          import runpy
           import secrets
           import shutil
           import stat
@@ -41,6 +43,7 @@ jobs:
           import tarfile
           from tempfile import TemporaryDirectory
           import time
+          import zipfile
           from urllib.parse import urlencode, urlsplit
           from urllib.request import HTTPRedirectHandler, Request, build_opener
 
@@ -181,22 +184,112 @@ jobs:
                   if not primary_failure:
                       raise
 
-          def read_parent(pin):
-              scope = urlencode({"service": "registry.docker.io", "scope": "repository:library/postgres:pull"})
-              token = json.loads(download(f"https://auth.docker.io/token?{scope}", 16384))["token"]
+          def verify_payload(data, limit, digest, label):
+              require(0 < len(data) <= limit, f"{label}: invalid size")
+              require(sha256(data) == digest.removeprefix("sha256:"), f"{label}: SHA-256 mismatch")
+
+          def registry(service, repository):
+              auth_host = "auth.docker.io" if service == "registry.docker.io" else "ghcr.io"
+              query = urlencode({"service": service, "scope": f"repository:{repository}:pull"})
+              token = json.loads(download(f"https://{auth_host}/token?{query}", 16384))["token"]
+              registry_host = "registry-1.docker.io" if service == "registry.docker.io" else service
               headers = {
                   "Authorization": f"Bearer {token}",
                   "Accept": "application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json",
               }
-              root = "https://registry-1.docker.io/v2/library/postgres"
-              index = download(f"{root}/manifests/{pin['index']}", 256 * 1024, headers)
+
+              def read(kind, ref):
+                  return download(f"https://{registry_host}/v2/{repository}/{kind}/{ref}", 256 * 1024, headers)
+
+              return read
+
+          def run(command, reason, log, allowed=(0,)):
+              with log.open("wb") as output:
+                  result = subprocess.run(command, stdout=output, stderr=subprocess.STDOUT, timeout=600)
+              require(result.returncode in allowed, f"{reason}: process exit {result.returncode}")
+              return result.returncode
+
+          def install_tool(tool, pin, target):
+              data = download(pin["url"], 128 * 1024 * 1024)
+              verify_payload(data, 128 * 1024 * 1024, pin["sha256"], tool)
+              with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
+                  members = [member for member in archive if member.name.removeprefix("./") == tool]
+                  require(len(members) == 1 and members[0].isfile() and 0 < members[0].size <= 256 * 1024 * 1024,
+                          f"{tool}: invalid executable member")
+                  with archive.extractfile(members[0]) as executable, target.open("xb") as output:
+                      shutil.copyfileobj(executable, output)
+              target.chmod(0o700)
+
+          def verify_db_freshness(metadata, now, version=2):
+              updated = datetime.fromisoformat(metadata["UpdatedAt"])
+              next_update = metadata.get("NextUpdate")
+              current = bool(next_update) and now < datetime.fromisoformat(next_update)
+              require(metadata["Version"] == version and timedelta(0) <= now - updated <= timedelta(hours=24)
+                      and current, "Missing, invalid or stale Trivy database")
+
+          def prepare_database(trivy, cache, log, pin, directory):
+              name = f"trivy-{directory}"
+              java = directory == "java-db"
+              schema = 1 if java else 2
+              repository = f"ghcr.io/aquasecurity/{name}"
+              require(pin == {"repository": repository, "tag": str(schema)}, "Unexpected Trivy database source")
+              raw = registry("ghcr.io", f"aquasecurity/{name}")("manifests", pin["tag"])
+              layers = json.loads(raw)["layers"]
+              media = "javadb" if java else "db"
+              require(len(layers) == 1 and layers[0]["mediaType"] == f"application/vnd.aquasec.trivy.{media}.layer.v1.tar+gzip",
+                      "Unexpected Trivy DB manifest")
+              reference = f"{repository}@sha256:{sha256(raw)}"
+              download = ["--java-db-repository", reference, "--download-java-db-only"] if java else [
+                  "--db-repository", reference, "--download-db-only",
+              ]
+              run(trivy + download, f"Download pinned {name} database", log)
+              metadata = json.loads((cache / directory / "metadata.json").read_bytes())
+              verify_db_freshness(metadata, datetime.now(timezone.utc), schema)
+              return {"reference": reference, "schema": schema, "updatedAt": metadata["UpdatedAt"],
+                      "nextUpdate": metadata.get("NextUpdate")}
+
+          def public_label(value, limit=256):
+              require(isinstance(value, str) and value.isprintable() and len(value) <= limit,
+                      "Invalid public inventory label")
+              return value
+
+          def sbom_projection(sbom):
+              packages = []
+              for component in sbom["components"]:
+                  purl = component.get("purl")
+                  if component.get("type") == "file" or not purl:
+                      continue
+                  require(purl.startswith("pkg:"), "Unexpected SBOM package URL")
+                  declarations = []
+                  for item in component.get("licenses", []):
+                      if "expression" in item:
+                          declarations.append({"expression": public_label(item["expression"])})
+                      elif "license" in item:
+                          declarations.append({key: public_label(item["license"][key])
+                                               for key in ("id", "name") if item["license"].get(key)})
+                  packages.append({"name": public_label(component["name"]),
+                                   "version": public_label(component["version"]),
+                                   "purl": public_label(purl, 2048), "licenses": declarations})
+              require(packages, "Missing SBOM package identities")
+              return packages
+
+          def apk_inventory(packages):
+              packages = sorted((p["name"], p["version"]) for p in packages if p["purl"].startswith("pkg:apk/"))
+              require(packages and len(packages) == len(set(packages)), "Missing or duplicate APK inventory")
+              return packages
+
+          def read_parent(pin):
+              read = registry("registry.docker.io", "library/postgres")
+              index = read("manifests", pin["index"])
               descriptor = amd64(json.loads(verified(index, len(index), pin["index"], "Parent index")))
               require(descriptor["digest"] == pin["manifest"], "Unexpected parent manifest")
-              manifest = download(f"{root}/manifests/{pin['manifest']}", 256 * 1024, headers)
-              config = json.loads(verified(manifest, descriptor["size"], pin["manifest"], "Parent manifest"))["config"]
+              manifest_bytes = read("manifests", pin["manifest"])
+              manifest = json.loads(verified(manifest_bytes, descriptor["size"], pin["manifest"], "Parent manifest"))
+              config = manifest["config"]
               require(config["digest"] == pin["config"], "Unexpected parent OCI config")
-              data = download(f"{root}/blobs/{pin['config']}", 256 * 1024, headers)
-              return json.loads(verified(data, config["size"], pin["config"], "Parent OCI config"))
+              data = read("blobs", pin["config"])
+              return manifest, json.loads(verified(data, config["size"], pin["config"], "Parent OCI config"))
+
 
           def layout_blob(layout, descriptor, limit):
               digest, size = descriptor["digest"], descriptor["size"]
@@ -222,13 +315,13 @@ jobs:
                   require(all(len(col) == 1 for col in identity), "Ambiguous APK record")
                   name, version, architecture = (col[0] for col in identity)
                   require(name not in records, "Duplicate APK package")
-                  records[name] = (version, architecture)
+                  records[name] = (version, architecture, tuple(rows))
               return records
 
           def verify_apk_versions(text, expected):
               records = apk_records(text)
               for name, version in expected.items():
-                  require(records.get(name) == (version, "x86_64"), f"Unexpected APK package: {name}")
+                  require(records.get(name, ())[:2] == (version, "x86_64"), f"Unexpected APK package: {name}")
               return records
 
           def verify_identity(passwd, uid, gid):
@@ -236,18 +329,22 @@ jobs:
               users = [int(line.split(":")[2]) for line in passwd.splitlines() if line]
               require(uid not in users, "Runner UID already exists in image passwd")
 
-          def inspect_layers(layout, layers, packages, uid, gid, release_series):
-              passwd, installed, release = "etc/passwd", "lib/apk/db/installed", "etc/alpine-release"
-              archive_paths = {passwd, installed, release, *(package["library"] for package in packages.values())}
-              parents = {parent for path in archive_paths for parent in PurePosixPath(path).parents}
+          def inspect_layers(layout, layers, pins, uid, gid):
+              packages, gosu = pins["packages"], pins["gosu"]
+              passwd, installed = "etc/passwd", "lib/apk/db/installed"
+              world, release = "etc/apk/world", "etc/alpine-release"
+              executable = gosu["path"]
+              watched = {passwd, installed, world, release, executable, *(pin["library"] for pin in packages.values())}
+              parents = {parent for path in watched for parent in PurePosixPath(path).parents}
               hidden = {str(path / ".wh..wh..opq") for path in parents}
               hidden.update(str(path.with_name(".wh." + path.name))
-                            for path in parents | {PurePosixPath(path) for path in archive_paths} if path.name)
+                            for path in parents | {PurePosixPath(name) for name in watched} if path.name)
               files = {}
               baseline = {}
               for number, layer in enumerate(layers):
                   data = layout_blob(layout, layer, 192 * 1024 * 1024)
                   seen = set()
+                  final = number == len(layers) - 1
                   with tarfile.open(fileobj=io.BytesIO(data), mode="r|*") as archive:
                       for member in archive:
                           path = PurePosixPath(member.name)
@@ -257,28 +354,52 @@ jobs:
                                   "Snakeoil path seen in OCI layer metadata")
                           require(name not in hidden and (path not in parents or member.isdir()),
                                   "Unexpected masking of an inspected OCI path")
-                          if number == len(layers) - 1:
-                              require(not name.endswith(".apk") and name != passwd, "Unexpected file retained in candidate layer")
-                          if name not in archive_paths:
+                          if final:
+                              require(not name.endswith((".apk", ".pub")) and name != passwd
+                                      and not name.startswith(("etc/apk/keys/", "tmp/s01-")),
+                                      "Unexpected input, trust key or identity retained in candidate layer")
+                          if name not in watched:
                               continue
                           require(name not in seen and member.isfile() and 0 < member.size <= 8 * 1024 * 1024,
                                   "Invalid OCI inspected archive entry")
+                          if final and name == executable:
+                              require((member.uid, member.gid, member.mode) == (0, 0, 0o755),
+                                      "Unexpected gosu executable owner or permissions")
                           seen.add(name)
                           files[name] = archive.extractfile(member).read()
                   if number == len(layers) - 2:
                       baseline = verify_apk_versions(files[installed].decode(), {
                           **{name: value["before"] for name, value in packages.items()}, "nss_wrapper": "1.1.12-r1",
                       })
+                      require(sha256(files[executable]) == gosu["parentSha256"], "Unexpected original gosu binary")
+                      parent_world = files[world].decode().splitlines()
                       verify_identity(files[passwd].decode(), uid, gid)
+                  if final:
+                      changed = {installed, executable, *(pin["library"] for pin in packages.values())}
+                      require(changed <= seen, "Replacement layer did not include each expected file")
+              release_series = pins["alpine"]
               require(re.fullmatch(rf"{re.escape(release_series)}\.\d+", files[release].decode().strip()),
                       "Unexpected Alpine release")
               result = verify_apk_versions(files[installed].decode(), {
                   **{name: value["version"] for name, value in packages.items()}, "nss_wrapper": "1.1.12-r1",
               })
-              require({k: v for k, v in baseline.items() if k not in packages}
-                      == {k: v for k, v in result.items() if k not in packages}, "Unexpected APK inventory change")
-              for pin in packages.values():
-                  require(sha256(files[pin["library"]]) == pin["librarySha256"], "Installed library digest mismatch")
+              require({name: row for name, row in baseline.items() if name not in packages}
+                      == {name: row for name, row in result.items() if name not in packages},
+                      "Unexpected APK inventory change")
+              def unrelated_world(lines):
+                  return [line for line in lines if re.split(r"[<>=~]", line, maxsplit=1)[0] not in packages]
+
+              require(unrelated_world(parent_world) == unrelated_world(files[world].decode().splitlines()),
+                      "Unexpected APK world change")
+              libraries = {name: sha256(files[pin["library"]]) for name, pin in packages.items()}
+              require(libraries == {name: pin["librarySha256"] for name, pin in packages.items()},
+                      "Installed library digest mismatch")
+              binary = files[executable]
+              require(binary.startswith(b"\x7fELF") and sha256(binary) != gosu["parentSha256"], "Gosu replacement ELF is missing")
+              return {"parent": sorted((name, row[0]) for name, row in baseline.items()),
+                      "candidate": sorted((name, row[0]) for name, row in result.items()),
+                      "apkDbSha256": sha256(files[installed]), "apkWorldSha256": sha256(files[world]),
+                      "gosuSha256": sha256(binary), "librarySha256": libraries}
 
           def ensure_private_directory(path, uid, gid):
               metadata = path.lstat()
@@ -497,19 +618,300 @@ jobs:
                   if created:
                       cleanup(["rm", "--force", *created], "Remove only this run's fixture containers")
 
+          def stage_gosu(work, pins):
+              gosu = pins["gosu"]
+              work.mkdir()
+              inputs = {"gosu-source.tar.gz": gosu["source"], "go.tar.gz": gosu["toolchain"]}
+              for source in gosu["moduleInputs"]:
+                  path = f"proxy/{source['module']}/@v/{source['version']}.{source['format']}"
+                  inputs[path] = source
+              for name, pin in inputs.items():
+                  destination = work / name
+                  destination.parent.mkdir(parents=True, exist_ok=True)
+                  destination.write_bytes(verified(download(pin["url"], pin["bytes"]),
+                                                   pin["bytes"], pin["sha256"], name))
+
+              notices = {}
+              for name, label, root in (("gosu-source.tar.gz", "gosu", f"gosu-{gosu['source']['commit']}"),
+                                        ("go.tar.gz", "Go", "go")):
+                  with tarfile.open(work / name, mode="r:gz") as archive:
+                      notice = gosu["notices"][label]
+                      entry = archive.getmember(f"{root}/{notice['path']}")
+                      require(entry.isfile() and 0 < entry.size <= 32 * 1024, "Unexpected tar notice")
+                      notices[label] = sha256(archive.extractfile(entry).read())
+              for source in gosu["moduleInputs"]:
+                  if source["format"] != "zip":
+                      continue
+                  module, version = source["module"], source["version"]
+                  with zipfile.ZipFile(work / "proxy" / module / "@v" / f"{version}.zip") as archive:
+                      notice = gosu["notices"][module]
+                      entry = archive.getinfo(f"{module}@{version}/{notice['path']}")
+                      require(0 < entry.file_size <= 32 * 1024, "Unexpected module notice")
+                      notices[module] = sha256(archive.read(entry))
+              require(notices == {name: row["sha256"] for name, row in gosu["notices"].items()},
+                      "Gosu source, compiler or dependency notice mismatch")
+              return notices
+
+          def open_ssl_source(pins):
+              source = Path("infra/images/s01-openssl-backport")
+              assets = pins["opensslProvider"]["assetsSha256"]
+              require(set(assets) == {"qualify.py", "Dockerfile", "pins.json"}, "Unexpected OpenSSL provider assets")
+              for name, digest in assets.items():
+                  require(sha256((source / name).read_bytes()) == digest, "OpenSSL provider source differs from pins")
+              return source / "qualify.py"
+
+          def consume_openssl(source, manifest, output):
+              with (output.parent / f"{output.name}.log").open("wb") as log:
+                  process = subprocess.run([
+                      sys.executable, str(source), "consume", "--profile", "runtime",
+                      "--consumer-pins", str(manifest), "--output", str(output),
+                  ], stdout=log, stderr=subprocess.STDOUT, timeout=3000)
+              require(process.returncode == 0, "OpenSSL runtime profile failed")
+
+          def validate_openssl(output, pins, binding, normalize):
+              receipt_file = output / "proof.json"
+              require(receipt_file.is_file() and not receipt_file.is_symlink() and receipt_file.stat().st_size <= 65536,
+                      "Invalid OpenSSL receipt")
+              receipt = json.loads(receipt_file.read_bytes())
+              expected, profile = pins["opensslCanonicalPayloadSha256"], pins["opensslProvider"]
+              required = {
+                  "status": "PASS", "profile": "runtime", "builderInputRead": "PASS",
+                  "providerAssetsSha256": profile["assetsSha256"], "release": profile["release"],
+                  "unsignedPackagePayloads": expected,
+                  "signatureEnvelope": {"format": "apk-v2-stored-gzip", "bytes": 2071},
+                  **binding,
+              }
+              require(all(receipt.get(field) == value for field, value in required.items()),
+                      "Unexpected OpenSSL build or checkout receipt")
+              key = receipt["publicSigningKey"]
+              names = {f"{package}-{pins['packages'][package]['version']}.apk"
+                       for package in ("libcrypto3", "libssl3")}
+              require(re.fullmatch(r"[a-zA-Z0-9_.-]+\.rsa\.pub", key["name"])
+                      and set(receipt["signedPackageSha256"]) == names,
+                      "Unexpected OpenSSL signing key or package selection")
+              require({path.name for path in output.iterdir()} == names | {"proof.json", key["name"]},
+                      "Unexpected file in OpenSSL output")
+              for name in sorted(names | {key["name"]}):
+                  path = output / name
+                  require(path.is_file() and not path.is_symlink() and 0 < path.stat().st_size <= 8 * 1024 * 1024,
+                          "Invalid OpenSSL profile file")
+                  data = path.read_bytes()
+                  if name == key["name"]:
+                      require(sha256(data) == key["sha256"], "OpenSSL public signing key differs")
+                      continue
+                  require(sha256(data) == receipt["signedPackageSha256"][name], "Signed OpenSSL APK differs")
+                  signature, payload = normalize(data, key["name"])
+                  require(signature + payload == data and sha256(payload) == expected[name],
+                          "OpenSSL APK payload or signature envelope differs")
+              return receipt
+
+          def stage_context(context, recipe, gosu_inputs, libxml, openssl, receipt):
+              context.mkdir()
+              package_dir = context / "packages"
+              package_dir.mkdir()
+              shutil.copyfile(recipe, context / "Dockerfile")
+              shutil.copytree(gosu_inputs, context / "gosu", copy_function=os.link)
+              os.link(libxml, package_dir / "libxml2.apk")
+              for name in receipt["signedPackageSha256"]:
+                  package = name.split("-3.5.9-", 1)[0]
+                  require(package in ("libcrypto3", "libssl3"), "Unexpected runtime package name")
+                  os.link(openssl / name, package_dir / f"{package}.apk")
+              public_key = receipt["publicSigningKey"]["name"]
+              os.link(openssl / public_key, package_dir / public_key)
+
+          def build_candidate(work, context, parent_ref, pins, run_id, tag):
+              layout, archive = work / "oci", work / "image.tar"
+              work.mkdir()
+              builder = f"s01-pg-build-{run_id}-{work.name}"
+              docker(["buildx", "create", "--name", builder, "--driver", "docker-container",
+                      "--driver-opt", f"image={pins['buildkit']},cpu-period=100000,cpu-quota=200000"],
+                     "Create pinned PostgreSQL builder")
+              try:
+                  gosu = pins["gosu"]
+                  arguments = {
+                      "PARENT_IMAGE": parent_ref, "SOURCE_DATE_EPOCH": pins["sourceDateEpoch"],
+                      "GOSU_VERSION": gosu["version"], "GO_VERSION": gosu["toolchain"]["version"],
+                      "GOSU_MOD_SHA256": gosu["moduleManifests"]["go.mod"],
+                      "GOSU_SUM_SHA256": gosu["moduleManifests"]["go.sum"],
+                  }
+                  build_args = [value for name, argument in arguments.items()
+                                for value in ("--build-arg", f"{name}={argument}")]
+                  docker(["buildx", "build", "--builder", builder, "--platform", pins["platform"],
+                          "--network", "none", "--no-cache", "--provenance=false", "--sbom=false", "--tag", tag,
+                          *build_args, "--output", f"type=oci,tar=false,rewrite-timestamp=true,dest={layout}",
+                          "--output", f"type=docker,rewrite-timestamp=true,dest={archive}", str(context)],
+                         "Build verified PostgreSQL image offline", limit=720)
+              finally:
+                  cleanup(["buildx", "rm", builder], "Remove this run's PostgreSQL builder")
+              return layout, archive
+
+          def inspect_export(layout, parent, parent_manifest, pins, uid, gid):
+              index = (layout / "index.json").read_bytes()
+              descriptor = amd64(json.loads(index))
+              image = json.loads(layout_blob(layout, descriptor, 256 * 1024))
+              config_digest = image["config"]["digest"]
+              config = json.loads(layout_blob(layout, image["config"], 256 * 1024))
+              verify_runtime(parent, config)
+              require(len(image["layers"]) == len(config["rootfs"]["diff_ids"])
+                      and [row["digest"] for row in image["layers"][:-1]]
+                      == [row["digest"] for row in parent_manifest["layers"]],
+                      "Inherited PostgreSQL layer content differs")
+              identity = {"index": f"sha256:{sha256(index)}", "manifest": descriptor["digest"],
+                          "config": config_digest, "layer": image["layers"][-1]["digest"]}
+              inspection = inspect_layers(layout, image["layers"], pins, uid, gid)
+              return identity, config, inspection
+
+          def verify_root_drop(config, pins, run_id):
+              # The official entrypoint starts as root and then uses gosu before initialization.
+              # All storage is tmpfs, and the only listener is the private Unix socket.
+              container = docker([
+                  "create", "--pull=never", "--name", f"s01-pg-{run_id}-demotion",
+                  "--label", f"s01.postgres.qualify={run_id}", "--user", "0:0", "--read-only",
+                  "--network", "none", "--cap-drop", "ALL", "--cap-add", "CHOWN", "--cap-add", "DAC_OVERRIDE",
+                  "--cap-add", "FOWNER", "--cap-add", "SETGID", "--cap-add", "SETUID",
+                  "--security-opt", "no-new-privileges=true", "--pids-limit", "128", "--memory", "384m", "--cpus", "1",
+                  "--log-driver", "json-file", "--log-opt", "max-size=1m", "--log-opt", "max-file=1",
+                  "--tmpfs", "/var/lib/postgresql/data:rw,noexec,nodev,nosuid,size=96m,mode=0700",
+                  "--tmpfs", "/run/postgresql:rw,noexec,nodev,nosuid,size=64m,uid=70,gid=70,mode=0775",
+                  "--tmpfs", "/tmp:rw,noexec,nodev,nosuid,size=64m,mode=1777",
+                  "--env", "POSTGRES_USER=s01_bootstrap", "--env", f"POSTGRES_PASSWORD={secrets.token_hex(24)}",
+                  "--env", ("POSTGRES_INITDB_ARGS=--encoding=UTF8 --auth-local=trust --auth-host=scram-sha-256 "
+                            f"--locale={pins['syntheticLocale']} --lc-collate={pins['syntheticCollation']}"),
+                  config, "postgres", "-c", "listen_addresses=", "-c", "ssl=off",
+                  "-c", "unix_socket_directories=/run/postgresql",
+              ], "Create root PostgreSQL demotion fixture").stdout.decode().strip()
+              require(re.fullmatch(r"[0-9a-f]{64}", container), "Invalid demotion fixture container ID")
+              try:
+                  docker(["start", container], "Start root PostgreSQL demotion fixture")
+                  deadline = time.monotonic() + 80
+                  probe = """test "$(cat /proc/1/comm)" = postgres &&
+          awk '/^[UG]id:/ {if ($2 != 70 || $3 != 70 || $4 != 70 || $5 != 70) exit 1; count++}
+               END {if (count != 2) exit 1}' /proc/1/status &&
+          pg_isready -q -h /run/postgresql -U s01_bootstrap -d postgres"""
+                  while time.monotonic() < deadline:
+                      record, = json.loads(docker(["inspect", container], "Inspect root PostgreSQL demotion fixture").stdout)
+                      host = record["HostConfig"]
+                      require(record["State"]["Running"] and record["Image"] == config
+                              and record["Config"]["User"] == "0:0" and host["NetworkMode"] == "none"
+                              and not host["PortBindings"] and not host["Binds"], "Unexpected demotion fixture identity")
+                      attempt = docker(["exec", container, "/bin/sh", "-ec", probe], "Check real postmaster UID/GID",
+                                       allowed=(0, 1))
+                      if attempt.returncode == 0:
+                          break
+                      time.sleep(1)
+                  else:
+                      raise QualificationError("PostgreSQL root entrypoint did not demote the postmaster")
+                  result = docker(["exec", container, "gosu", "--version"], "Read installed gosu version")
+                  gosu = pins["gosu"]
+                  expected = f"{gosu['version']} ({gosu['toolchain']['version']} on linux/amd64; gc)"
+                  require(result.stdout.decode().strip() == expected, "Installed gosu version differs")
+                  version = psql(container, "postgres", "s01_bootstrap", "SHOW server_version_num;", "Check demoted postmaster")
+                  require(version == pins["expectedServerVersionNum"], "Demoted PostgreSQL version differs")
+                  return {"entrypointUser": "0:0", "postmasterUser": "70:70", "gosuVersion": expected, "tcpListeners": 0}
+              finally:
+                  cleanup(["rm", "--force", container], "Remove this run's PostgreSQL demotion fixture")
+
+          def scan_image(work, pins, label, target, identity, tools):
+              sbom_path = work / f"{label}-sbom.json"
+              result = {}
+              run([str(tools["syft"]), target["syft"], "--platform", pins["platform"],
+                   "-o", f"cyclonedx-json={sbom_path}"], f"{label} SBOM", work / "syft.log")
+              sbom = sbom_path.read_bytes()
+              result["sbomSha256"] = sha256(sbom)
+              result["sbomPackages"] = sbom_projection(json.loads(sbom))
+              levels = ("UNKNOWN", "LOW", "MEDIUM", "HIGH", "CRITICAL")
+              fields = {"vuln": "Vulnerabilities", "secret": "Secrets", "license": "Licenses"}
+              for scanner, field in fields.items():
+                  raw = work / f"{label}-{scanner}.json"
+                  options = ["--scanners", scanner, "--severity", ",".join(levels), "--exit-code", "42",
+                             "--skip-db-update", "--skip-java-db-update", "--offline-scan", "--skip-check-update",
+                             "--skip-version-check", "--disable-telemetry", "--ignorefile", "/dev/null",
+                             "--format", "json", "--output", str(raw)]
+                  options += {"vuln": ["--list-all-pkgs", "--ignore-unfixed=false"],
+                              "secret": [], "license": ["--license-full"]}[scanner]
+                  status = run(tools["trivy"] + options + target["trivy"], f"{label} {scanner}",
+                               work / "trivy.log", (0, 42))
+                  content = raw.read_bytes()
+                  report = json.loads(content)
+                  require(report["SchemaVersion"] == 2 and report["ArtifactType"] == "container_image"
+                          and report["Metadata"]["ImageID"] == identity["config"], "Trivy scanned an unexpected image")
+                  rows = report.get("Results") or []
+                  findings = [item for row in rows for item in row.get(field, [])]
+                  require(bool(findings) == (status == 42), "Trivy output disagrees with the exit code")
+                  counts = dict.fromkeys(levels, 0)
+                  for item in findings:
+                      require(item["Severity"] in counts, "Unexpected scanner severity")
+                      counts[item["Severity"]] += 1
+                  result[scanner] = {"counts": counts, "exitCode": status, "reportSha256": sha256(content)}
+                  if scanner == "vuln":
+                      os_info = report["Metadata"]["OS"]
+                      require(os_info["Family"] == "alpine" and re.fullmatch(r"3\.24(?:\.\d+)?", os_info["Name"]),
+                              "Trivy did not scan Alpine 3.24")
+                      require(any(row["Class"] == "os-pkgs" and row["Type"] == "alpine" for row in rows),
+                              "Trivy lacks Alpine package findings or coverage")
+                      go_rows = [row for row in rows if row.get("Type") == "gobinary"
+                                 and row.get("Target", "").removeprefix("/") == pins["gosu"]["path"]]
+                      require(len(go_rows) == 1, "Trivy lacks the gosu Go binary scan")
+                      major_go = sorted({public_label(item["Version"]) for item in go_rows[0]["Packages"]
+                                         if item.get("Name") == "stdlib"})
+                      if label == "candidate":
+                          expected_go = pins["gosu"]["toolchain"]["version"].removeprefix("go")
+                          require([version.removeprefix("v") for version in major_go] == [expected_go],
+                                  "Trivy did not observe the expected gosu Go standard library")
+                      result[scanner]["goStandardLibrary"] = major_go
+                      result[scanner]["advisories"] = sorted({public_label(item["VulnerabilityID"]) for item in findings})
+                  if scanner == "license":
+                      result[scanner]["rows"] = [{key: public_label(item[key]) for key in ("PkgName", "Name", "Severity")
+                                                   if item.get(key)} for item in findings]
+              return {"identity": identity, **result}
+
+          def enforce_candidate_policy(report):
+              require(not any(report["vuln"]["counts"][level] for level in ("HIGH", "CRITICAL")),
+                      "Candidate has HIGH or CRITICAL vulnerability findings")
+              require(report["secret"]["exitCode"] == 0, "Candidate contains secret findings")
+
+          def qualify_scans(work, pins, parent_ref, layout, identity, inventory, proof):
+              tools = {name: work / name for name in ("trivy", "syft")}
+              for name, destination in tools.items():
+                  install_tool(name, pins[name], destination)
+              cache = work / "trivy-cache"
+              tools["trivy"] = [str(tools["trivy"]), "--cache-dir", str(cache), "image"]
+              log = work / "db.log"
+              proof["scannerPins"] = {name: pins[name] for name in ("trivy", "syft")}
+              proof["databases"] = {
+                  key: prepare_database(tools["trivy"], cache, log, pins["trivy"]["databases"][key], directory)
+                  for key, directory in (("vulnerability", "db"), ("java", "java-db"))
+              }
+              targets = {
+                  "parent": ({"syft": "registry:" + parent_ref, "trivy": ["--image-src", "remote", parent_ref]}, pins["parent"]),
+                  "candidate": ({"syft": f"oci-dir:{layout}", "trivy": ["--input", str(layout)]}, identity),
+              }
+              proof["scans"] = {}
+              for label, (target, image) in targets.items():
+                  scanned = scan_image(work, pins, label, target, image, tools)
+                  proof["scans"][label] = scanned
+                  require(apk_inventory(scanned["sbomPackages"]) == sorted(tuple(row) for row in inventory[label]),
+                          "SBOM and installed APK inventory disagree")
+              for control in proof["databases"].values():
+                  verify_db_freshness({"UpdatedAt": control["updatedAt"], "NextUpdate": control["nextUpdate"],
+                                       "Version": control["schema"]}, datetime.now(timezone.utc), control["schema"])
+              enforce_candidate_policy(proof["scans"]["candidate"])
+
           def qualify(work, proof):
               manifest = Path("infra/images/s01-postgres/pins.json")
               recipe = manifest.with_name("Dockerfile")
               pins = json.loads(manifest.read_bytes())
               head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
-              require(head == os.environ["HEAD_SHA"], "Checkout differs from PR head")
+              require(re.fullmatch(r"[a-f0-9]{40}", head) and head == os.environ["HEAD_SHA"], "Checkout differs from PR head")
               uid, gid = os.getuid(), os.getgid()
               ensure_private_directory(work, uid, gid)
               require(pins["platform"] == "linux/amd64" and pins["alpine"] == "3.24"
                       and set(pins["packages"]) == {"libxml2", "libssl3", "libcrypto3"}, "Unexpected build pins")
+              tree = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], text=True).strip()
+              run_id = os.environ["GITHUB_RUN_ID"] + "-" + os.environ["GITHUB_RUN_ATTEMPT"]
+              require(re.fullmatch(r"[0-9]+-[0-9]+", run_id), "Invalid official CI run identity")
               proof.update({
-                  "head": head, "base": os.environ["BASE_SHA"],
-                  "tree": subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], text=True).strip(),
+                  "head": head, "base": os.environ["BASE_SHA"], "tree": tree,
                   "run": os.environ["GITHUB_RUN_ID"], "attempt": os.environ["GITHUB_RUN_ATTEMPT"],
                   "uid": uid, "gid": gid, "platform": pins["platform"], "buildkit": pins["buildkit"],
                   "pinsSha256": sha256(manifest.read_bytes()), "dockerfileSha256": sha256(recipe.read_bytes()),
@@ -517,64 +919,69 @@ jobs:
                   "parent": pins["parent"], "packages": pins["packages"],
               })
               milestone(proof, "checkout-and-runner-bound")
-              parent = read_parent(pins["parent"])
-              milestone(proof, "parent-config-verified")
-              context = work / "context"
-              package_dir = context / "packages"
-              package_dir.mkdir(parents=True)
-              shutil.copyfile(recipe, context / "Dockerfile")
-              for name, pin in pins["packages"].items():
-                  url = f"https://dl-cdn.alpinelinux.org/alpine/v{pins['alpine']}/main/x86_64/{name}-{pin['version']}.apk"
-                  data = verified(download(url, pin["bytes"]), pin["bytes"], pin["sha256"], name)
-                  (package_dir / f"{name}.apk").write_bytes(data)
-              milestone(proof, "package-inputs-verified")
-              layout, archive = work / "oci", work / "image.tar"
-              run_id = os.environ["GITHUB_RUN_ID"] + "-" + os.environ["GITHUB_RUN_ATTEMPT"]
-              require(re.fullmatch(r"[0-9]+-[0-9]+", run_id), "Invalid official CI run identity")
-              builder, tag = f"s01-pg-build-{run_id}", f"s01-postgres-candidate:{run_id}"
+              parent_manifest, parent = read_parent(pins["parent"])
               parent_ref = f"docker.io/library/postgres:{pins['parent']['tag']}@{pins['parent']['manifest']}"
-              docker(["buildx", "create", "--name", builder, "--driver", "docker-container",
-                      "--driver-opt", f"image={pins['buildkit']}"], "Create pinned PostgreSQL builder")
-              try:
-                  milestone(proof, "builder-created")
-                  docker(["buildx", "build", "--builder", builder, "--platform", pins["platform"],
-                          "--network", "none", "--provenance=false", "--sbom=false", "--tag", tag,
-                          "--build-arg", f"PARENT_IMAGE={parent_ref}",
-                          "--output", f"type=oci,tar=false,dest={layout}",
-                          "--output", f"type=docker,dest={archive}", str(context)],
-                         "Build verified PostgreSQL image offline", limit=480)
-                  milestone(proof, "docker-and-oci-exports-created")
-              finally:
-                  cleanup(["buildx", "rm", builder], "Remove this run's PostgreSQL builder")
-              index = (layout / "index.json").read_bytes()
-              descriptor = amd64(json.loads(index))
-              image = json.loads(layout_blob(layout, descriptor, 256 * 1024))
-              config_digest = image["config"]["digest"]
-              config = json.loads(layout_blob(layout, image["config"], 256 * 1024))
-              verify_runtime(parent, config)
-              require(len(image["layers"]) == len(config["rootfs"]["diff_ids"]), "OCI layer count differs")
-              proof["candidate"] = {"index": f"sha256:{sha256(index)}", "manifest": descriptor["digest"],
-                                    "config": config_digest, "layer": image["layers"][-1]["digest"]}
-              inspect_layers(layout, image["layers"], pins["packages"], uid, gid, pins["alpine"])
-              proof["verifiedPathsAndInstalledLibraries"] = "PASS"
-              milestone(proof, "oci-config-and-corrected-packages-verified")
+              milestone(proof, "parent-config-verified")
+              libxml = pins["packages"]["libxml2"]
+              data = verified(download(libxml["url"], libxml["bytes"]), libxml["bytes"], libxml["sha256"], "libxml2")
+              libxml_archive = work / "libxml2.apk"
+              libxml_archive.write_bytes(data)
+              notice = download(libxml["sourceNotice"], 32 * 1024)
+              require(sha256(notice) == libxml["sourceNoticeSha256"], "Unexpected libxml2 source notice")
+              gosu_inputs = work / "gosu-inputs"
+              proof["sourceNotices"] = {
+                  "libxml2": libxml["sourceNoticeSha256"],
+                  "openssl": pins["opensslProvider"]["sourceLicenseSha256"],
+                  "gosuAndDependencies": stage_gosu(gosu_inputs, pins),
+              }
+              source = open_ssl_source(pins)
+              normalize = runpy.run_path(str(source))["normalize_signature"]
+              binding = {"providerHead": head, "providerTree": tree,
+                         "consumerPins": {"path": str(manifest), "sha256": proof["pinsSha256"]}}
+              tag = f"s01-postgres-candidate:{run_id}"
+              exports = []
+              proof["openssl"] = []
+              for label in ("first", "second"):
+                  milestone(proof, f"{label}-openssl-runtime-started")
+                  openssl = work / f"{label}-openssl"
+                  consume_openssl(source, manifest, openssl)
+                  receipt = validate_openssl(openssl, pins, binding, normalize)
+                  proof["openssl"].append({field: receipt[field] for field in (
+                      "publicSigningKey", "unsignedPackagePayloads", "signedPackageSha256", "providerAssetsSha256", "release",
+                  )})
+                  context = work / f"{label}-context"
+                  stage_context(context, recipe, gosu_inputs, libxml_archive, openssl, receipt)
+                  layout, archive = build_candidate(work / label, context, parent_ref, pins, run_id, tag)
+                  identity, config, inventory = inspect_export(layout, parent, parent_manifest, pins, uid, gid)
+                  exports.append((identity, config, inventory))
+                  milestone(proof, f"{label}-image-and-inventory-verified")
+              require(proof["openssl"][0]["publicSigningKey"]["sha256"] != proof["openssl"][1]["publicSigningKey"]["sha256"],
+                      "Reproducibility requires independently signed OpenSSL transactions")
+              require(exports[0] == exports[1], "Independent PostgreSQL OCI builds differ")
+              identity, config, inventory = exports[0]
+              proof.update(candidate=identity, reproducible="PASS", installed=inventory,
+                           gosu={key: pins["gosu"][key] for key in ("version", "source", "toolchain", "moduleInputs")})
+              milestone(proof, "reproducible-oci-and-gosu-verified")
+              qualify_scans(work, pins, parent_ref, work / "first" / "oci", identity, inventory, proof)
+              milestone(proof, "fresh-scans-verified")
               engine = docker(["version", "--format", "{{.Server.Version}}"], "Read Docker engine version").stdout.decode().strip()
               proof["dockerEngineVersion"] = validate_engine_version(engine)
-              milestone(proof, "docker-engine-verified")
 
-              docker(["image", "load", "--input", str(archive)], "Load the Docker export", limit=150)
+              config_digest = identity["config"]
+              docker(["image", "load", "--input", str(work / "first" / "image.tar")], "Load the Docker export", limit=150)
               try:
                   loaded, = json.loads(docker(["image", "inspect", tag], "Inspect loaded image").stdout)
                   require(loaded["Id"] == config_digest
                           and loaded["RootFS"]["Layers"] == config["rootfs"]["diff_ids"], "Loaded image differs from OCI export")
                   proof["loadedImage"] = loaded["Id"]
                   milestone(proof, "loaded-image-config-verified")
+                  proof["demotion"] = verify_root_drop(config_digest, pins, run_id)
                   proof["native"] = {}
                   native_checks(config_digest, work, pins, uid, gid, proof["native"])
               finally:
                   cleanup(["image", "rm", tag], "Remove this run's loaded image")
 
-          proof = {"scope": "PostgreSQL Alpine candidate startup, restart and isolated logical restore"}
+          proof = {"scope": "Reproducible PostgreSQL Alpine, digest-bound scans and isolated restore"}
           try:
               with TemporaryDirectory(prefix="s01-postgres-", dir=os.environ["RUNNER_TEMP"]) as tmp:
                   qualify(Path(tmp), proof)
@@ -583,7 +990,7 @@ jobs:
               proof.update(status="BLOCKED", reason=str(error), dockerFailure=error.diagnostic)
           except QualificationError as error:
               proof.update(status="BLOCKED", reason=str(error))
-          except (OSError, KeyError, IndexError, ValueError, TypeError, tarfile.TarError, subprocess.SubprocessError) as error:
+          except (OSError, KeyError, IndexError, ValueError, TypeError, tarfile.TarError, zipfile.BadZipFile, subprocess.SubprocessError) as error:
               proof.update(status="ERROR", reason=type(error).__name__)
           finally:
               outcome = {key: proof[key] for key in ("status", "reason", "dockerFailure") if key in proof}
@@ -592,7 +999,10 @@ jobs:
               (Path(os.environ["RUNNER_TEMP"]) / "s01-postgres-evidence.json").write_text(formatted)
               with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a") as summary:
                   summary.write("### S01 PostgreSQL Alpine candidate\n\n")
-                  summary.write("\x60\x60\x60json\n" + formatted + "\x60\x60\x60\n")
+                  compact = json.loads(formatted)
+                  for image in compact.get("scans", {}).values():
+                      image.pop("sbomPackages", None)
+                  summary.write("\x60\x60\x60json\n" + json.dumps(compact, indent=2) + "\n\x60\x60\x60\n")
           raise SystemExit(0 if proof["status"] == "PASS" else 1)
           PYTHON
       - name: Retain sanitized PostgreSQL evidence
