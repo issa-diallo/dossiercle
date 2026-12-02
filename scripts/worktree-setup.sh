@@ -89,6 +89,8 @@ if [[ -f .local/environment.json ]]; then
 fi
 python3 - <<'PY'
 import hashlib, io, json, os, secrets, socket, subprocess, tarfile, sys
+import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -220,11 +222,26 @@ else:
     (local / 'data_pg').mkdir(mode=0o700)
     (local / 'journal').mkdir(mode=0o700)
 verify(private, root, state.get('ownerConfirmationKeyFingerprint'))
-def acquire(item, destination):
+def download_artifact(item):
+    with urllib.request.urlopen(item['url'], timeout=60) as response:
+        return response.read()
+
+def download_test_tool(item):
+    for attempt, delay in enumerate((2, 5, 12), start=1):
+        try:
+            return download_artifact(item)
+        except urllib.error.HTTPError as error:
+            if error.code not in {500, 502, 503, 504}:
+                raise
+            print(f"Retrying {item['name']} after HTTP {error.code} (attempt {attempt}/4)", file=sys.stderr)
+        time.sleep(delay)
+    return download_artifact(item)
+
+def acquire(item, destination, *, download=download_artifact):
     if destination.exists():
         content = destination.read_bytes()
     else:
-        content = urllib.request.urlopen(item['url'], timeout=60).read()
+        content = download(item)
     assert hashlib.sha256(content).hexdigest() == item['sha256'], 'Artifact checksum mismatch'
     if not destination.exists():
         destination.write_bytes(content)
@@ -260,7 +277,7 @@ for dependency in manifest['pythonDependencies']:
 for item in manifest.get('testTools', []):
     assert item['lifecycle'].startswith('extract data only')
     archive=local/(item['name']+'.deb')
-    acquire(item,archive)
+    acquire(item,archive,download=download_test_tool)
     executable=root/item['executablePath']
     if not executable.exists():
         subprocess.run(['dpkg-deb','--extract',str(archive),str(local/'oath-tools')],check=True)
